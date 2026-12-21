@@ -1,0 +1,354 @@
+================================================================================
+ZASM v5.0 (Zero-dependency Assembler) — LLM & Developer Complete Reference Specification (ZASM.txt)
+================================================================================
+Purpose: Paste this file directly into any AI model so it knows EXACTLY what
+syntax, registers, directives, preprocessor features, prefixes, decorators,
+instructions, and CLI flags ZASM v5.0 (Zero-dependency Assembler) supports.
+
+Target Architecture: x86-64 (64-bit Intel syntax, NASM-like)
+Output Formats:      Windows PE32+ executable (.exe, CUI/GUI) and COFF (.obj)
+Compiler Version:    ZASM v5.0 (Zero-dependency Assembler) (C++17, zero external dependencies)
+
+--------------------------------------------------------------------------------
+1. STRICT RULES FOR AI CODE GENERATION
+--------------------------------------------------------------------------------
+- Use **Intel syntax**: `mnemonic dst, src` (NOT AT&T `%rax` syntax).
+- Default mode is **64-bit** (`bits 64`, `default rel`, `use64` are accepted and ignored).
+- Comments: `;` (line), `//` (line), `/* ... */` (block).
+- Labels: `name:` (global) or `.local:` (scoped to the last global label).
+- NASM-style labels without colon are valid before data/reserve/times:
+    msg db "Hello", 0
+    buf resb 64
+- Windows x64 ABI calling convention:
+    1st arg: RCX/XMM0 | 2nd: RDX/XMM1 | 3rd: R8/XMM2 | 4th: R9/XMM3
+    Shadow space: allocate 32 bytes (`sub rsp, 32` or `sub rsp, 40` for 16-byte align).
+- Entry points recognized automatically: `_start`, `main`, `WinMain` (or `-e <sym>`).
+- Do NOT emit unsupported directives like `struc`/`endstruc` or `proc`/`endp`.
+- Do NOT use 32-bit absolute addressing without `rel` when referencing data labels;
+  prefer `[rel label]` or `[label]` (ZASM treats bare `[label]` as RIP-relative).
+- Constants in `equ` or `=` support `+`, `-`, `*`, `/`, `%`, `<<`, `>>`, `&`, `|`, `^`, `~`, `( )`, `$`, `$$`.
+
+--------------------------------------------------------------------------------
+2. CLI OPTIONS
+--------------------------------------------------------------------------------
+  zasm <input.asm ...> [options]
+
+  -f <obj|exe>                 Output format (auto-detected from -o or defaults to exe)
+  -o <file>                    Output file path
+  -e <symbol>                  PE entry point override (default: _start, main, WinMain)
+  -s <console|gui>             PE subsystem: console (CUI) or gui (GUI)
+  --map <file>                 Generate symbol & section map (.map)
+  --error-log <file>           Save detailed plain-text diagnostics log to file
+  --json-errors                Emit structured JSON diagnostics on stderr
+  --color <auto|always|never>  ANSI color mode for diagnostics (default: auto)
+  --max-errors <N>             Max errors printed before truncation (default: 50)
+  --list-instructions          Print all supported instruction mnemonics
+  --dump-hex                   Print hex dump of assembled sections
+  -O1                          Peephole optimizer (mov r,0 -> xor r32,r32; drop add/sub r,0)
+  -v, --verbose                Print section and symbol summary
+  -h, --help                   Show help
+
+--------------------------------------------------------------------------------
+3. PREPROCESSOR DIRECTIVES
+--------------------------------------------------------------------------------
+  %define NAME value           Text macro substitution (up to 3 passes)
+  %assign NAME expr            Numeric macro evaluation (+ - * / == != < > <= >=)
+  %undef NAME                  Remove defined macro
+  %include "file.asm"          Include file relative to current file directory
+  %ifdef NAME ... %else ... %endif
+  %ifndef NAME ... %else ... %endif
+  %if expr ... %else ... %endif
+  %rep COUNT ... %endrep       Repeat block COUNT times (nestable)
+  %macro NAME PARAM_COUNT      Multi-line macro; use %1, %2, ... for arguments
+    ...
+  %endmacro
+  %warning message             Emit preprocessor warning (W1001)
+  %error message               Emit preprocessor error (E1005)
+
+--------------------------------------------------------------------------------
+4. ASSEMBLER DIRECTIVES
+--------------------------------------------------------------------------------
+  Sections:
+    section .text | .data | .rdata | .rodata | .bss | .code
+    segment <name>
+
+  Symbols & Imports:
+    global sym1, sym2          (aliases: globl, export)
+    extern sym1, sym2          (alias: extrn)
+    import user32.dll MessageBoxA, GetAsyncKeyState
+    NAME equ EXPR              (alias: NAME = EXPR)
+      Supports `$` (current offset), `$$` (section start = 0), labels, constants.
+
+  Data Emission:
+    db   1 byte  (integers, strings "hi\n", 'A', labels)
+    dw   2 bytes
+    dd   4 bytes (integers, floats, labels)
+    dq   8 bytes (integers, doubles, labels)
+    dt   10 bytes
+    do / ddq 16 bytes
+    dy   32 bytes
+    dz   64 bytes
+
+  Space Reservation (.bss or zero-filled):
+    resb N  (1B) | resw N (2B) | resd N (4B) | resq N (8B)
+    rest N (10B) | reso N (16B)| resy N (32B)| resz N (64B)
+
+  Layout:
+    align N / alignb N         Pads .text with 0x90 (NOP), data with 0x00
+    times N <statement>        Repeat statement N times
+
+  Ignored NASM compatibility headers:
+    bits 64 | default rel | cpu ... | use64
+
+--------------------------------------------------------------------------------
+5. LITERALS & EXPRESSIONS
+--------------------------------------------------------------------------------
+  Decimal:     42, -10, 1_000_000
+  Hexadecimal: 0xFF, 0X1A2B, 0FFh, 1Ah
+  Binary:      0b1010_0101, 1010b
+  Octal:       0o755, 755o, 755q
+  Float:       3.14159, -0.5, 1.5e-3
+  Char/String: 'A', 'ABCD' (up to 8 bytes packed imm), "Hello\r\n\0"
+               Escapes in double quotes: \n \r \t \0 \\ \' \"
+  Operators:   |  ^  &  <<  >>  +  -  *  /  %  ~ (unary)  + - (unary)  ( )
+
+--------------------------------------------------------------------------------
+6. REGISTERS
+--------------------------------------------------------------------------------
+  64-bit GPR:  rax rbx rcx rdx rsi rdi rbp rsp r8 r9 r10 r11 r12 r13 r14 r15 rip
+  32-bit GPR:  eax ebx ecx edx esi edi ebp esp r8d r9d r10d r11d r12d r13d r14d r15d
+  16-bit GPR:  ax  bx  cx  dx  si  di  bp  sp  r8w r9w r10w r11w r12w r13w r14w r15w
+  8-bit GPR:   al  bl  cl  dl  ah  bh  ch  dh  spl bpl sil dil r8b..r15b
+  128-bit Vec: xmm0 .. xmm31   (xmm16..xmm31 auto-encode via EVEX!)
+  256-bit Vec: ymm0 .. ymm31   (ymm16..ymm31 auto-encode via EVEX!)
+  512-bit Vec: zmm0 .. zmm31   (EVEX encoding)
+  Opmask:      k0 .. k7        (AVX-512 predicate masks)
+  x87 FPU:     st0 .. st7
+  MMX:         mm0 .. mm7
+  Control:     cr0 cr2 cr3 cr4 cr8
+  Debug:       dr0 .. dr7
+  Tile (AMX):  tmm0 .. tmm7    (recognized by parser)
+
+--------------------------------------------------------------------------------
+7. MEMORY ADDRESSING, SIZE OVERRIDES & PREFIXES
+--------------------------------------------------------------------------------
+  Forms:
+    [rax]                      Base only
+    [rax + rbx*4 + 16]         Base + Index*Scale (scale MUST be 1, 2, 4, or 8) + Disp
+    [rax + 4*rbx - 8]          Reverse scale syntax supported
+    [rel label] / [label]      RIP-relative addressing
+    [rip + 0x10]               Explicit RIP-relative displacement
+    [fs:0x30] / fs:[0x30]      Segment override prefix (fs, gs, cs, ds, es, ss)
+    [gs:0x60] / gs:[0x60]
+
+  Size overrides (`ptr` keyword optional):
+    byte, word, dword, qword, tword/tbyte, oword/dqword/xmmword,
+    ymmword/qqword, zmmword
+
+  Instruction prefixes:
+    lock, rep, repe, repz, repne, repnz, xacquire, xrelease, notrack
+
+--------------------------------------------------------------------------------
+8. AVX-512 EVEX DECORATORS
+--------------------------------------------------------------------------------
+  Any supported AVX/AVX2/FMA/AVX-512 instruction automatically upgrades to
+  4-byte EVEX (`0x62`) encoding when using `zmm*`, `xmm16..31`, `ymm16..31`,
+  or any decorator below:
+
+    {k1} .. {k7}               Write-masking predicate register (`{k0}` = unmasked)
+    {z}                        Zero-masking (combine as `zmm0{k1}{z}`)
+    {1to2}, {1to4}, {1to8}, {1to16}   Memory broadcast on source operand
+    {sae}                      Suppress All Exceptions
+    {rn-sae}                   Round to nearest (even) + SAE
+    {rd-sae}                   Round down (-inf) + SAE
+    {ru-sae}                   Round up (+inf) + SAE
+    {rz-sae}                   Round toward zero + SAE
+
+  Example:
+    vaddps zmm0{k1}{z}, zmm1, zmm2
+    vaddps zmm0{k2}, zmm1, [rax]{1to16}
+    vaddps zmm0, zmm1, zmm2, {rn-sae}
+    vpdpbusd zmm0{k1}, zmm1, zmm2
+
+--------------------------------------------------------------------------------
+9. SUPPORTED INSTRUCTION SET (COMPLETE BY CATEGORY)
+--------------------------------------------------------------------------------
+[A] Core / Data Movement / Control Flow / Misc
+  nop, ret, ret imm16, leave, hlt, int imm8, int1, int3, into, ud2, enter
+  push, pop, pushf, pushfq, popf, popfq
+  call, jmp (rel32, r64, m64)
+  loop, loope, loopz, loopne, loopnz (rel8)
+  jcxz, jecxz, jrcxz (rel8)
+  Jcc (rel32): jo, jno, jb/jnae/jc, jnb/jae/jnc, jz/je, jnz/jne, jbe/jna,
+               jnbe/ja, js, jns, jp/jpe, jnp/jpo, jl/jnge, jnl/jge, jle/ng, jnle/g
+  CMOVcc:      cmov<cc> r, r/m
+  SETcc:       set<cc> r/m8
+  lea, mov (GPR/mem/imm/label/cr/dr), movzx, movsx, movsxd, movbe, movnti,
+  movdiri, movdir64b, bswap, xchg, xadd, cmpxchg, cmpxchg8b, cmpxchg16b
+  cbw, cwde, cdqe, cdq, cqo
+  clc, stc, cmc, cli, sti, cld, std, lahf, sahf, salc
+  in, out
+
+[B] Integer ALU, Shifts & Bit Manipulation
+  add, or, adc, sbb, and, sub, xor, cmp, test
+  adcx, adox (ADX multi-precision carry arithmetic)
+  inc, dec, not, neg, mul, imul (1/2/3-op), div, idiv
+  rol, ror, rcl, rcr, shl, sal, shr, sar, shld, shrd
+  bsf, bsr, bt, bts, btr, btc
+  ABM:  popcnt, tzcnt, lzcnt
+  BMI1: andn, bextr, blsi, blsmsk, blsr
+  BMI2: bzhi, pdep, pext, rorx, sarx, shlx, shrx, mulx
+  SSE4.2: crc32
+
+[C] String Operations
+  movsb/w/d/q, stosb/w/d/q, lodsb/w/d/q, cmpsb/w/d/q, scasb/w/d/q
+
+[D] System, Security, CET, PKU, TSX, FSGSBASE, Cache & Fences
+  syscall, sysret, sysretq, sysenter, sysexit, iret, iretq, swapgs
+  cpuid, rdtsc, rdtscp, rdpmc, rdmsr, wrmsr, xgetbv, xsetbv, pause
+  lfence, mfence, sfence, serialize, clzero
+  endbr64, endbr32
+  rdfsbase, rdgsbase, wrfsbase, wrgsbase
+  rdrand, rdseed
+  clflush, clflushopt, clwb, cldemote, invlpg
+  prefetcht0, prefetcht1, prefetcht2, prefetchnta, prefetchw
+  lgdt, lidt, sgdt, sidt, sldt, str, smsw, lmsw, wbinvd, invd, rsm
+  fxsave, fxrstor, xsave, xrstor, xsaveopt, xsavec, xsaves, xrstors
+  ldmxcsr, stmxcsr, emms
+  TSX: xbegin, xend, xabort, xtest
+  PKU: rdpkru, wrpkru
+  CET: incsspd, incsspq, rdsspd, rdsspq, saveprevssp, rstorssp,
+       setssbsy, clrssbsy, wrssd, wrssq, wrussd, wrussq
+
+[E] x87 FPU
+  finit, fninit, fld1, fldz, fldpi, fld, fst, fstp, fild, fxch
+  fadd, faddp, fsub, fsubp, fmul, fmulp, fdiv, fdivp, fidiv
+  fsqrt, fsin, fcos, frndint, fyl2x, f2xm1, fscale, fcom, fucom
+
+[F] SSE / SSE2 / SSE3 / SSSE3 / SSE4.1 / SSE4.2
+  Moves: movss, movsd, movaps, movups, movapd, movupd, movdqa, movdqu, movq, movd,
+         movhlps, movlhps, movhps, movlps, movhpd, movlpd, movntps, movntpd, movntdq,
+         movntdqa, movmskps, movmskpd, pmovmskb, movshdup, movsldup, movddup, lddqu
+  Float/Double: add/sub/mul/div/sqrt/min/max (ps/pd/ss/sd), rcpps/ss, rsqrtps/ss,
+                haddps/pd, hsubps/pd, addsubps/pd, dpps, dppd,
+                and/andn/or/xor (ps/pd), comisd/ss, ucomisd/ss,
+                cmpps/pd/ss/sd (imm8), ptest, shufps/pd, unpckl/h (ps/pd),
+                blendps/pd, blendvps/vpd, pblendw, pblendvb, roundps/pd/ss/sd
+  Int SIMD: pxor, pand, pandn, por,
+            padd/psub (b/w/d/q/sb/sw/usb/usw),
+            pmullw, pmulld, pmulhw, pmulhuw, pmulhrsw, pmuludq, pmuldq, pmaddwd, pmaddubsw,
+            pavgb/w, psadbw, pabsb/w/d, psignb/w/d, phaddw/d/sw, phsubw/d/sw,
+            pmin/pmax (ub/uw/ud/sb/sw/sd),
+            pcmpeq/pcmpgt (b/w/d/q),
+            pshufb, pshufd, pshuflw, pshufhw, palignr,
+            punpckl/h (bw/wd/dq/qdq), packsswb/dw, packuswb/dw,
+            psllw/d/q, psrlw/d/q, psraw/d, pslldq, psrldq,
+            pmovsx/pmovzx (bw/bd/bq/wd/wq/dq),
+            pinsrb/w/d/q, pextrb/w/d/q,
+            pcmpistri, pcmpistrm, pcmpestri, pcmpestrm, mpsadbw, phminposuw
+  Convert: cvtsi2ss/sd, cvtss2si/sd, cvtsd2si/ss, cvttss2si, cvttsd2si,
+           cvtps2pd, cvtpd2ps, cvtps2dq, cvttps2dq, cvtpd2dq, cvttpd2dq, cvtdq2ps, cvtdq2pd
+
+[G] Crypto: AES-NI / VAES / PCLMULQDQ / SHA
+  AES-NI: aesenc, aesenclast, aesdec, aesdeclast, aesimc, aeskeygenassist
+  VAES:   vaesenc, vaesenclast, vaesdec, vaesdeclast, vaesimc, vaeskeygenassist
+  CLMUL:  pclmulqdq, vpclmulqdq
+  SHA:    sha1rnds4, sha1nexte, sha1msg1, sha1msg2, sha256rnds2, sha256msg1, sha256msg2
+
+[H] AVX / AVX2 / F16C (VEX 3-byte)
+  vzeroupper, vzeroall
+  vmovaps/ups/apd/upd/dqa/dqu/ss/sd/d/q, vmovhlps/lhps, vmovshdup/sldup/ddup, vlddqu
+  vadd/sub/mul/div/min/max/sqrt (ps/pd/ss/sd), vrcpps/ss, vrsqrtps/ss
+  vhadd/vhsub/vaddsub (ps/pd), vand/vandn/vor/vxor (ps/pd)
+  vcmpps/pd/ss/sd, vcomiss/sd, vucomiss/sd, vdpps/pd, vroundps/pd, vptest
+  vblendps/pd, vpblendw, vpblendd, vpalignr
+  vshufps/pd, vunpckl/h (ps/pd), vperm2f128, vperm2i128, vpermilps/pd, vpermps, vpermd, vpermpd, vpermq
+  vbroadcastss/sd/f128/i128, vpbroadcastb/w/d/q, vextractf128/i128, vinsertf128/i128
+  vpadd/vpsub (b/w/d/q/sb/sw/usb/usw), vpmullw/ld/hw/huw/hrsw/udq/dq, vpmaddwd/ubsw
+  vpavgb/w, vpsadbw, vpabsb/w/d, vpsignb/w/d, vphaddw/d/sw, vphsubw/d/sw
+  vpmin/vpmax (ub/uw/ud/sb/sw/sd), vpand/vpandn/vpor/vpxor
+  vpcmpeq/vpcmpgt (b/w/d/q), vpshufb/d/lw/hw
+  vpunpckl/h (bw/wd/dq/qdq), vpacksswb/dw, vpackuswb/dw
+  vpsllw/d/q, vpsrlw/d/q, vpsraw/d, vpslldq, vpsrldq, vpsllvd/vq, vpsrlvd/vq, vpsravd
+  vpmovsx/vpmovzx (bw/bd/bq/wd/wq/dq)
+  F16C: vcvtph2ps, vcvtps2ph
+  Convert: vcvtps2pd/pd2ps/ps2dq/ttps2dq/pd2dq/ttpd2dq/dq2ps/dq2pd
+
+[I] FMA3 (Fused Multiply-Add)
+  vfmadd132/213/231   (ps, pd, ss, sd)
+  vfmsub132/213/231   (ps, pd, ss, sd)
+  vfnmadd132/213/231  (ps, pd, ss, sd)
+  vfnmsub132/213/231  (ps, pd, ss, sd)
+  vfmaddsub132/213/231 (ps, pd)
+  vfmsubadd132/213/231 (ps, pd)
+
+[J] AVX-512 EVEX & AVX-VNNI / AI Acceleration
+  EVEX Moves: vmovdqa32, vmovdqa64, vmovdqu8, vmovdqu16, vmovdqu32, vmovdqu64,
+              vmovaps/ups/apd/upd (with zmm / xmm16+ / ymm16+ / {kN}{z})
+  EVEX ALU:   vadd/sub/mul/div/min/max/sqrt/and/andn/or/xor (ps/pd),
+              vpadd/vpsub (b/w/d/q), vpabsq, vpmulld, vpmullq,
+              vpandd/q, vpord/q, vpxord/q, vfmadd/vfmsub/vfnmadd/vfnmsub (EVEX)
+  VNNI (AI):  vpdpbusd, vpdpbusds, vpdpwssd, vpdpwssds (EVEX for zmm/masked, VEX for ymm/xmm)
+  Opmask:     kmov (b/w/d/q), kand/kandn/kor/kxor/kxnor/knot/kadd (b/w/d/q),
+              kshiftl/kshiftr (b/w/d/q), ktest/kortest (b/w/d/q), kunpck (bw/wd/dq)
+
+--------------------------------------------------------------------------------
+10. DIAGNOSTIC / ERROR CODES
+--------------------------------------------------------------------------------
+  E1000  I/O: file not found or unreadable
+  E1001  Preprocessor: %include file not found
+  E1002  Preprocessor: unmatched %else/%endif or unclosed %if / %error
+  E2001  Lexer: unexpected/invalid character
+  E2002  Lexer: unterminated string/character literal
+  E2003  Lexer: invalid numeric literal or digit for base
+  E2004  Lexer: unterminated /* ... */ block comment
+  E3001  Parser: unexpected token / invalid operand
+  E3002  Parser: missing closing ']', ')', or '}'
+  E3003  Parser: invalid memory operand or SIB scale (must be 1,2,4,8)
+  E3004  Parser: invalid directive syntax
+  E3005  Parser: division or modulo by zero in constant expression
+  E3006  Parser: invalid EQU expression
+  E3007  Parser: unknown AVX-512 decorator
+  E4001  Encoder: unknown mnemonic (includes Levenshtein "Did you mean?")
+  E4002  Encoder: invalid operand count/combination for known mnemonic
+  E4003  Encoder: undefined label/symbol (includes Levenshtein "Did you mean?")
+  E4004  Encoder: duplicate label definition
+  E4005  Encoder: short relative jump (rel8) out of range
+  E5001  Linker: duplicate global symbol across modules
+  E5002  Writer: COFF/PE output error
+  W1001  Preprocessor: user %warning directive
+
+  JSON Diagnostics format (--json-errors):
+    { "error_count": N, "warning_count": M, "diagnostics": [
+        { "severity": "error", "code": "E4001", "phase": "encoder",
+          "file": "...", "line": 8, "column": 5, "length": 3,
+          "message": "...", "snippet": "...", "suggestion": "...", "note": "" }
+    ] }
+
+--------------------------------------------------------------------------------
+11. COMPLETE MINIMAL EXAMPLE (WINDOWS x64 PE EXE)
+--------------------------------------------------------------------------------
+section .data
+    msg db "Hello from ZASM v5.0 (Zero-dependency Assembler)!", 13, 10, 0
+    msg_len equ $ - msg - 1
+
+section .bss
+    written resd 1
+
+section .text
+    global _start
+    extern GetStdHandle, WriteFile, ExitProcess
+
+_start:
+    sub rsp, 40                ; shadow space + 16-byte stack alignment
+    mov ecx, -11               ; STD_OUTPUT_HANDLE
+    call GetStdHandle
+    mov rcx, rax               ; hFile
+    lea rdx, [rel msg]         ; lpBuffer
+    mov r8d, msg_len           ; nNumberOfBytesToWrite
+    lea r9, [rel written]      ; lpNumberOfBytesWritten
+    mov qword [rsp+32], 0      ; lpOverlapped = NULL
+    call WriteFile
+    xor ecx, ecx
+    call ExitProcess
+================================================================================
