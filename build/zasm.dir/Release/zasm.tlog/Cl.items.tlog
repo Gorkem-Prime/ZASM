@@ -1,0 +1,11 @@
+C:\ZASM\src\main.cpp;C:\ZASM\build\zasm.dir\Release\main.obj
+C:\ZASM\src\diagnostics.cpp;C:\ZASM\build\zasm.dir\Release\diagnostics.obj
+C:\ZASM\src\preprocessor.cpp;C:\ZASM\build\zasm.dir\Release\preprocessor.obj
+C:\ZASM\src\lexer.cpp;C:\ZASM\build\zasm.dir\Release\lexer.obj
+C:\ZASM\src\parser.cpp;C:\ZASM\build\zasm.dir\Release\parser.obj
+C:\ZASM\src\encoder.cpp;C:\ZASM\build\zasm.dir\Release\encoder.obj
+C:\ZASM\src\legacy_encoder.cpp;C:\ZASM\build\zasm.dir\Release\legacy_encoder.obj
+C:\ZASM\src\bin_writer.cpp;C:\ZASM\build\zasm.dir\Release\bin_writer.obj
+C:\ZASM\src\coff_writer.cpp;C:\ZASM\build\zasm.dir\Release\coff_writer.obj
+C:\ZASM\src\elf_writer.cpp;C:\ZASM\build\zasm.dir\Release\elf_writer.obj
+C:\ZASM\src\pe_writer.cpp;C:\ZASM\build\zasm.dir\Release\pe_writer.obj

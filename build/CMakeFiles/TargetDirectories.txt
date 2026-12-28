@@ -1,0 +1,3 @@
+C:/ZASM/build/CMakeFiles/zasm.dir
+C:/ZASM/build/CMakeFiles/ALL_BUILD.dir
+C:/ZASM/build/CMakeFiles/ZERO_CHECK.dir
