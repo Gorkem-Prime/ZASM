@@ -1,11 +1,12 @@
 #include "lexer.h"
 #include <cctype>
 #include <cstdlib>
+#include <sstream>
 
 namespace zasm {
 
 Lexer::Lexer(const std::string& source, const std::string& filePath)
-    : src_(source), filePath_(filePath) {}
+    : src_(source), filePath_(filePath), currentFile_(filePath) {}
 
 char Lexer::peek(size_t offset) const {
     if (pos_ + offset >= src_.size()) return '\0';
@@ -30,7 +31,7 @@ void Lexer::addError(const std::string& code, int line, int col, int len,
     d.severity = DiagSeverity::Error;
     d.code = code;
     d.phase = "lexer";
-    d.file = filePath_;
+    d.file = currentFile_;
     d.line = line;
     d.column = col;
     d.length = len < 1 ? 1 : len;
@@ -77,137 +78,99 @@ Token Lexer::readNumber() {
     tok.kind = TokenKind::Number;
     tok.line = line_;
     tok.column = col_;
+    tok.file = currentFile_;
     size_t startPos = pos_;
 
     std::string raw;
-    int base = 10;
-    bool isFloat = false;
-
-    if (peek() == '0' && (peek(1) == 'x' || peek(1) == 'X')) {
+    while (std::isalnum(static_cast<unsigned char>(peek())) || peek() == '_' || peek() == '.') {
         raw += advance();
-        raw += advance();
-        base = 16;
-        while (std::isxdigit(static_cast<unsigned char>(peek())) || peek() == '_') {
-            char c = advance();
-            if (c != '_') raw += c;
-        }
-        if (raw.size() <= 2) {
-            addError("E2003", tok.line, tok.column, static_cast<int>(pos_ - startPos),
-                     "Gecersiz onaltilik (hex) sayi sabiti: '" + raw + "'",
-                     "Ornek: 0x1A, 0xFF");
-        }
-    } else if (peek() == '0' && (peek(1) == 'b' || peek(1) == 'B')) {
-        raw += advance();
-        raw += advance();
-        base = 2;
-        while (peek() == '0' || peek() == '1' || peek() == '_') {
-            char c = advance();
-            if (c != '_') raw += c;
-        }
-        if (raw.size() <= 2) {
-            addError("E2003", tok.line, tok.column, static_cast<int>(pos_ - startPos),
-                     "Gecersiz ikilik (binary) sayi sabiti: '" + raw + "'",
-                     "Ornek: 0b1010");
-        }
-    } else if (peek() == '0' && (peek(1) == 'o' || peek(1) == 'O')) {
-        raw += advance();
-        raw += advance();
-        base = 8;
-        while ((peek() >= '0' && peek() <= '7') || peek() == '_') {
-            char c = advance();
-            if (c != '_') raw += c;
-        }
-        if (raw.size() <= 2) {
-            addError("E2003", tok.line, tok.column, static_cast<int>(pos_ - startPos),
-                     "Gecersiz sekizlik (octal) sayi sabiti: '" + raw + "'",
-                     "Ornek: 0o755");
-        }
-    } else {
-        while (std::isxdigit(static_cast<unsigned char>(peek())) || peek() == '_') {
-            char c = advance();
-            if (c != '_') raw += c;
-        }
-
-        if (peek() == '.' && std::isdigit(static_cast<unsigned char>(peek(1)))) {
-            isFloat = true;
-            raw += advance();
-            while (std::isdigit(static_cast<unsigned char>(peek())) || peek() == '_') {
-                char c = advance();
-                if (c != '_') raw += c;
-            }
-        }
-        if ((peek() == 'e' || peek() == 'E') &&
-            (isFloat || (peek(1) == '+' || peek(1) == '-' || std::isdigit(static_cast<unsigned char>(peek(1)))))) {
-            isFloat = true;
-            raw += advance();
-            if (peek() == '+' || peek() == '-') raw += advance();
-            while (std::isdigit(static_cast<unsigned char>(peek()))) {
-                raw += advance();
-            }
-        }
-
-        if (!isFloat) {
-            char suffix = peek();
-            if (suffix == 'h' || suffix == 'H') {
-                advance();
-                base = 16;
-            } else if ((suffix == 'q' || suffix == 'Q' || suffix == 'o' || suffix == 'O') &&
-                       !std::isalnum(static_cast<unsigned char>(peek(1)))) {
-                advance();
-                base = 8;
-            } else if ((suffix == 'b' || suffix == 'B') && !std::isalnum(static_cast<unsigned char>(peek(1)))) {
-                bool allBin = !raw.empty();
-                for (char ch : raw) {
-                    if (ch != '0' && ch != '1') { allBin = false; break; }
-                }
-                if (allBin) {
-                    advance();
-                    base = 2;
-                }
-            }
-        }
     }
 
     tok.text = raw;
     tok.length = static_cast<int>(pos_ - startPos);
-    if (isFloat) {
+
+    // Floating point: decimal point or exponent on decimal mantissa
+    if (raw.find('.') != std::string::npos ||
+        ((raw.find('e') != std::string::npos || raw.find('E') != std::string::npos) &&
+         raw.find_first_of("xXhHbBoOqQyY") == std::string::npos)) {
         tok.kind = TokenKind::Float;
         tok.floatValue = std::strtod(raw.c_str(), nullptr);
         return tok;
     }
 
-    std::string parseStr = raw;
-    if (base == 16 && parseStr.size() >= 2 && parseStr[0] == '0' && (parseStr[1] == 'x' || parseStr[1] == 'X')) {
-        parseStr = parseStr.substr(2);
-    } else if (base == 2 && parseStr.size() >= 2 && parseStr[0] == '0' && (parseStr[1] == 'b' || parseStr[1] == 'B')) {
-        parseStr = parseStr.substr(2);
-    } else if (base == 8 && parseStr.size() >= 2 && parseStr[0] == '0' && (parseStr[1] == 'o' || parseStr[1] == 'O')) {
-        parseStr = parseStr.substr(2);
+    int base = 10;
+    std::string digits = raw;
+    bool hasSuffix = false;
+
+    auto lowerRaw = [](const std::string& s) {
+        std::string o = s;
+        for (char& c : o) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return o;
+    };
+    std::string lo = lowerRaw(raw);
+    char last = lo.empty() ? '\0' : lo.back();
+
+    if (lo.size() >= 2 && lo[0] == '0' && lo[1] == 'x') {
+        base = 16; digits = raw.substr(2);
+    } else if (lo.size() >= 3 && lo[0] == '0' && lo[1] == 'b' && last != 'h') {
+        base = 2; digits = raw.substr(2);
+    } else if (lo.size() >= 2 && lo[0] == '0' && (lo[1] == 'y' || lo[1] == 'b') && last == 'h') {
+        // NASM: 0BH / 0B0h -> hexadecimal because of trailing 'h'
+        base = 16; digits = raw.substr(0, raw.size() - 1); hasSuffix = true;
+    } else if (lo.size() >= 2 && lo[0] == '0' && lo[1] == 'y') {
+        base = 2; digits = raw.substr(2);
+    } else if (lo.size() >= 2 && lo[0] == '0' && (lo[1] == 'o' || lo[1] == 'q')) {
+        base = 8; digits = raw.substr(2);
+    } else if (lo.size() >= 3 && lo[0] == '0' && lo[1] == 'd' &&
+               digits.find_first_not_of("0123456789_", 2) == std::string::npos) {
+        base = 10; digits = raw.substr(2);
+    } else if (last == 'h') {
+        base = 16; digits = raw.substr(0, raw.size() - 1); hasSuffix = true;
+    } else if (last == 'b' || last == 'y') {
+        std::string body = raw.substr(0, raw.size() - 1);
+        bool allBin = !body.empty();
+        for (char ch : body) if (ch != '0' && ch != '1' && ch != '_') { allBin = false; break; }
+        if (allBin) { base = 2; digits = body; hasSuffix = true; }
+    } else if (last == 'q' || last == 'o') {
+        base = 8; digits = raw.substr(0, raw.size() - 1); hasSuffix = true;
+    } else if (last == 'd') {
+        std::string body = raw.substr(0, raw.size() - 1);
+        bool allDec = !body.empty();
+        for (char ch : body) if (!std::isdigit(static_cast<unsigned char>(ch)) && ch != '_') { allDec = false; break; }
+        if (allDec) { base = 10; digits = body; hasSuffix = true; }
     }
 
-    if (!parseStr.empty()) {
-        uint64_t uv = 0;
-        for (char c : parseStr) {
-            uint64_t d = 0;
-            if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
-            else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
-            if (d >= static_cast<uint64_t>(base)) {
-                addError("E2003", tok.line, tok.column, tok.length,
-                         "Sayi tabani (" + std::to_string(base) + ") icin gecersiz rakam: '" + std::string(1, c) + "'");
-                break;
-            }
-            if (uv > (UINT64_MAX - d) / static_cast<uint64_t>(base)) {
-                addError("E2003", tok.line, tok.column, tok.length,
-                         "Sayi sabiti 64-bit sinirini asti: '" + raw + "'",
-                         "64-bit isaretsiz tamsayi siniri (0..0xFFFFFFFFFFFFFFFF) icinde bir deger kullanin.");
-                break;
-            }
-            uv = uv * static_cast<uint64_t>(base) + d;
-        }
-        tok.numValue = static_cast<int64_t>(uv);
-        tok.isUnsigned = (uv > 0x7FFFFFFFFFFFFFFFULL);
+    std::string parseStr;
+    for (char c : digits) if (c != '_') parseStr += c;
+
+    if (parseStr.empty() && !hasSuffix) {
+        addError("E2003", tok.line, tok.column, tok.length,
+                 "Gecersiz sayi sabiti: '" + raw + "'");
+        return tok;
     }
+
+    uint64_t uv = 0;
+    for (char c : parseStr) {
+        uint64_t d = 0;
+        if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+        else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+        if (d >= static_cast<uint64_t>(base)) {
+            addError("E2003", tok.line, tok.column, tok.length,
+                     "Sayi tabani (" + std::to_string(base) + ") icin gecersiz rakam: '" + std::string(1, c) + "'",
+                     "NASM sabitleri: 0FFh, 0BH, 1010b, 0b1010, 755o, 0x1A");
+            break;
+        }
+        if (uv > (UINT64_MAX - d) / static_cast<uint64_t>(base)) {
+            addError("E2003", tok.line, tok.column, tok.length,
+                     "Sayi sabiti 64-bit sinirini asti: '" + raw + "'",
+                     "64-bit isaretsiz tamsayi siniri (0..0xFFFFFFFFFFFFFFFF) icinde bir deger kullanin.");
+            break;
+        }
+        uv = uv * static_cast<uint64_t>(base) + d;
+    }
+    tok.numValue = static_cast<int64_t>(uv);
+    tok.isUnsigned = (uv > 0x7FFFFFFFFFFFFFFFULL);
     return tok;
 }
 
@@ -216,6 +179,7 @@ Token Lexer::readString(char quote) {
     tok.kind = TokenKind::String;
     tok.line = line_;
     tok.column = col_;
+    tok.file = currentFile_;
     size_t startPos = pos_;
     advance(); // opening quote
 
@@ -260,6 +224,7 @@ Token Lexer::readIdentifier() {
     tok.kind = TokenKind::Identifier;
     tok.line = line_;
     tok.column = col_;
+    tok.file = currentFile_;
 
     while (std::isalnum(static_cast<unsigned char>(peek())) ||
            peek() == '_' || peek() == '.' || peek() == '@' || peek() == '?') {
@@ -272,7 +237,7 @@ Token Lexer::readIdentifier() {
 std::vector<Token> Lexer::tokenize() {
     std::vector<Token> tokens;
     auto pushTok = [&](TokenKind k, const std::string& t, int line, int col, int len = 1) {
-        tokens.push_back({k, t, 0, 0.0, false, line, col, len});
+        tokens.push_back({k, t, 0, 0.0, false, line, col, len, currentFile_});
     };
 
     while (pos_ < src_.size()) {
@@ -282,6 +247,31 @@ std::vector<Token> Lexer::tokenize() {
         char c = peek();
         int line = line_;
         int col = col_;
+
+        // Preprocessor line marker: #line <num> "<file>"
+        if (c == '#' && col == 1) {
+            size_t end = pos_;
+            while (end < src_.size() && src_[end] != '\n') ++end;
+            std::string directive = src_.substr(pos_, end - pos_);
+            if (directive.rfind("#line ", 0) == 0) {
+                std::istringstream ls(directive.substr(6));
+                int ln = 0;
+                std::string fn;
+                ls >> ln;
+                ls >> std::ws;
+                if (ls.peek() == '"') {
+                    std::getline(ls, fn);
+                    if (!fn.empty() && fn.front() == '"') fn.erase(fn.begin());
+                    if (!fn.empty() && fn.back() == '"') fn.pop_back();
+                }
+                if (ln > 0) {
+                    line_ = ln - 1; // advancing past this marker's newline brings us to line ln
+                    if (!fn.empty()) currentFile_ = fn;
+                }
+                pos_ = end;
+                continue;
+            }
+        }
 
         if (c == '\n') {
             advance();

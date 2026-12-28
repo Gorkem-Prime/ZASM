@@ -21,6 +21,7 @@ public:
     std::string process(const std::string& source, const std::string& filePath = "");
     const std::vector<std::string>& errors() const { return errors_; }
     const std::vector<std::string>& warnings() const { return warnings_; }
+    const std::vector<std::string>& includedFiles() const { return includedFiles_; }
 
 private:
     std::unordered_map<std::string, std::string> defines_;
@@ -28,6 +29,8 @@ private:
     std::unordered_set<std::string> includeGuard_;
     std::vector<std::string> errors_;
     std::vector<std::string> warnings_;
+    std::vector<std::string> includedFiles_;
+    int macroCounter_ = 0;
 
     static std::string trim(const std::string& s);
     static std::string stripComment(const std::string& s);

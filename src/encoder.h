@@ -10,14 +10,19 @@ namespace zasm {
 class Encoder {
 public:
     void setFilePath(const std::string& path) { filePath_ = path; }
+    void setFlatBin(bool v) { flatBin_ = v; }
+    CpuMode mode() const { return mode_; }
     AssembleResult assemble(const std::vector<Statement>& statements);
     static const std::vector<std::string>& supportedMnemonics();
 
 private:
     AssembleResult result_;
     std::string filePath_;
+    std::string currentFile_;
     std::string currentSection_ = ".text";
     std::string lastGlobalLabel_;
+    CpuMode mode_ = CpuMode::Bits64;
+    bool flatBin_ = false;
     int pass_ = 1;
 
     SectionData& getOrCreateSection(const std::string& name);
@@ -32,6 +37,10 @@ private:
     bool resolveConstant(const std::string& name, int64_t& out) const;
     bool getSymbolOffset(const std::string& name, const std::string& curSec, uint64_t& outOffset, bool& sameSection, bool& isExtern) const;
     bool evalEquExpr(const Statement& stmt, const SectionData& sec, int64_t& out);
+    bool evalTokens(const std::vector<Token>& toks, int line, const SectionData& sec, int64_t& out, bool reportErrors = true);
+    size_t logicalSize(const SectionData& sec) const;
+    void materialize(SectionData& sec);
+    int64_t resolveMemDisp(const Operand& rmOp, int line, const SectionData& sec, bool& ok);
 
     void runPass(const std::vector<Statement>& statements, int pass);
     void processStatement(const Statement& stmt);
@@ -53,6 +62,10 @@ private:
     static uint8_t makeSIB(uint8_t scale, uint8_t index, uint8_t base);
     static bool fitsImm8(int64_t v);
     static bool fitsImm32(int64_t v);
+    bool validateRexAndHighByte(uint8_t rex, bool needByteRex,
+                                const Operand* opA, const Operand* opB,
+                                int line);
+    void validateImmFits(int64_t imm, RegSize sz, const Operand& immOp, int line);
 
     void emitModRMAndMem(
         SectionData& sec,
@@ -87,6 +100,15 @@ private:
     );
 
     void emitRel32Target(SectionData& sec, const std::string& rawLabel, int64_t addend, int line, int col = 0, int len = 1);
+
+    // 16/32-bit legacy mode encoder
+    void emitInstructionLegacy(const Statement& stmt, SectionData& sec);
+    void emitLegacyMemTail(SectionData& sec, uint8_t regField, const Operand& rmOp, int line, int trailingImmBytes = 0);
+    void emitLegacyPrefixes(SectionData& sec, const Operand& rmOp, int opSize, bool addr16, uint8_t segOverride = 0);
+    bool legacyResolveImmediate(const Operand& op, int line, const SectionData& sec, int64_t& out);
+    void emitLegacyBranch(const Statement& stmt, SectionData& sec, const std::vector<Operand>& rops);
+    void emitLegacyAlu(const Statement& stmt, SectionData& sec, const std::vector<Operand>& rops);
+    void emitLegacyGroup(const Statement& stmt, SectionData& sec, const std::vector<Operand>& rops);
 };
 
 } // namespace zasm

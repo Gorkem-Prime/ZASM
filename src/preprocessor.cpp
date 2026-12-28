@@ -184,7 +184,24 @@ std::string Preprocessor::processInternal(const std::string& source, const std::
         lines.push_back(rawLine);
     }
 
+    // NASM line continuation: a trailing '\' joins the next physical line
+    std::vector<std::string> joined;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        std::string cur = lines[i];
+        while (!cur.empty() && cur.back() == '\\' && i + 1 < lines.size()) {
+            cur.pop_back();
+            ++i;
+            cur += " " + trim(lines[i]);
+        }
+        joined.push_back(cur);
+    }
+    lines.swap(joined);
+
     std::ostringstream out;
+    if (depth > 0) out << "#line 1 \"" << filePath << "\"\n";
+    std::string structName;
+    bool inStruct = false;
+    int64_t structOffset = 0;
     struct CondFrame { bool parentActive; bool active; bool anyTaken; };
     std::vector<CondFrame> condStack;
     auto isActive = [&]() -> bool {
@@ -193,6 +210,101 @@ std::string Preprocessor::processInternal(const std::string& source, const std::
 
     for (size_t i = 0; i < lines.size(); ++i) {
         std::string trimmed = trim(lines[i]);
+
+        // NASM struc / endstruc -> synthesize EQU constants for field offsets
+        {
+            std::istringstream ss(trimmed);
+            std::string kw;
+            ss >> kw;
+            std::string klo = toLower(kw);
+            if (klo == "struc" && !inStruct) {
+                std::string name;
+                ss >> name;
+                if (!name.empty() && name.back() == ':') name.pop_back();
+                if (!name.empty()) {
+                    structName = name;
+                    inStruct = true;
+                    structOffset = 0;
+                    // optional base offset: struc NAME, base
+                    std::string rest;
+                    std::getline(ss, rest);
+                    size_t comma = rest.find(',');
+                    if (comma != std::string::npos) {
+                        int64_t base = evalSimpleExpr(rest.substr(comma + 1));
+                        structOffset = base;
+                    }
+                    continue;
+                }
+            }
+            if (klo == "endstruc" && inStruct) {
+                out << structName << "_size equ " << structOffset << "\n";
+                out << structName << ".size equ " << structOffset << "\n";
+                out << "#line " << (i + 2) << " \"" << filePath << "\"\n";
+                inStruct = false;
+                structName.clear();
+                continue;
+            }
+            if (inStruct) {
+                std::string code = trim(stripComment(trimmed));
+                if (code.empty()) continue;
+                // field label: ".field:" or ".field"
+                size_t p = 0;
+                if (code[0] == '.') {
+                    p = 1;
+                    while (p < code.size() && (std::isalnum(static_cast<unsigned char>(code[p])) ||
+                                               code[p] == '_' || code[p] == '.')) ++p;
+                    std::string field = code.substr(1, p - 1);
+                    if (!field.empty()) {
+                        if (p < code.size() && code[p] == ':') ++p;
+                        out << structName << "." << field << " equ " << structOffset << "\n";
+                    }
+                }
+                std::string rest = trim(code.substr(std::min(p, code.size())));
+                std::istringstream rs(rest);
+                std::string d;
+                rs >> d;
+                std::string dlo = toLower(d);
+                int width = 0;
+                if (dlo == "resb" || dlo == "db") width = 1;
+                else if (dlo == "resw" || dlo == "dw") width = 2;
+                else if (dlo == "resd" || dlo == "dd") width = 4;
+                else if (dlo == "resq" || dlo == "dq") width = 8;
+                else if (dlo == "rest" || dlo == "dt") width = 10;
+                else if (dlo == "reso" || dlo == "do" || dlo == "ddq") width = 16;
+                if (width > 0) {
+                    std::string arg;
+                    std::getline(rs, arg);
+                    arg = trim(arg);
+                    if (dlo.rfind("res", 0) == 0) {
+                        int64_t n = evalSimpleExpr(arg);
+                        structOffset += n * width;
+                    } else {
+                        auto args = splitArgs(arg);
+                        int64_t n = 0;
+                        for (const auto& a : args) {
+                            if (a.size() >= 2 && (a.front() == '\'' || a.front() == '"')) {
+                                std::string s = a.substr(1, a.size() - 2);
+                                n += static_cast<int64_t>(s.size());
+                            } else n += 1;
+                        }
+                        structOffset += n * width;
+                    }
+                } else if (dlo == "align" || dlo == "alignb") {
+                    std::string arg;
+                    std::getline(rs, arg);
+                    int64_t a = evalSimpleExpr(arg);
+                    if (a > 1) {
+                        int64_t rem = structOffset % a;
+                        if (rem != 0) structOffset += a - rem;
+                    }
+                } else if (dlo == "times") {
+                    std::string arg;
+                    std::getline(rs, arg);
+                    // handled poorly inside struct; ignore
+                }
+                continue;
+            }
+        }
 
         // Handle % directives
         if (!trimmed.empty() && trimmed[0] == '%') {
@@ -285,7 +397,9 @@ std::string Preprocessor::processInternal(const std::string& source, const std::
                 } else {
                     std::ostringstream ss;
                     ss << fin.rdbuf();
-                    out << processInternal(ss.str(), fullPath, depth + 1) << "\n";
+                    includedFiles_.push_back(fullPath);
+                    out << processInternal(ss.str(), fullPath, depth + 1);
+                    out << "#line " << (i + 2) << " \"" << filePath << "\"\n";
                 }
                 continue;
             }
@@ -352,8 +466,18 @@ std::string Preprocessor::processInternal(const std::string& source, const std::
             auto args = splitArgs(trim(argStr));
             const MacroDef& def = mIt->second;
             std::ostringstream expanded;
+            std::string macroPrefix = "__zasm_ml" + std::to_string(++macroCounter_) + "_";
             for (const auto& bl : def.body) {
                 std::string lineOut = bl;
+                // NASM macro-local labels: %%name -> unique global label
+                size_t lp = 0;
+                while ((lp = lineOut.find("%%", lp)) != std::string::npos) {
+                    size_t after = lp + 2;
+                    while (after < lineOut.size() && (std::isalnum(static_cast<unsigned char>(lineOut[after])) ||
+                                                      lineOut[after] == '_' || lineOut[after] == '.')) ++after;
+                    lineOut.replace(lp, 2, macroPrefix);
+                    lp += macroPrefix.size();
+                }
                 for (size_t p = args.size(); p-- > 0; ) {
                     std::string ph = "%" + std::to_string(p + 1);
                     size_t pos = 0;

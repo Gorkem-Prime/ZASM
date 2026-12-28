@@ -139,6 +139,32 @@ static std::string guessImportDll(const std::string& funcName) {
     return "kernel32.dll";
 }
 
+static constexpr uint16_t IMAGE_REL_BASED_DIR64 = 10;
+
+static std::vector<uint8_t> buildBaseRelocSection(const std::vector<uint32_t>& rvas) {
+    if (rvas.empty()) return {};
+    std::map<uint32_t, std::vector<uint16_t>> blocks;
+    for (uint32_t rva : rvas) {
+        uint32_t pageRva = rva & ~0xFFFu;
+        uint16_t pageOff = static_cast<uint16_t>(rva & 0xFFFu);
+        blocks[pageRva].push_back(static_cast<uint16_t>((IMAGE_REL_BASED_DIR64 << 12) | pageOff));
+    }
+    std::vector<uint8_t> relocBytes;
+    for (auto& kv : blocks) {
+        auto& entries = kv.second;
+        if (entries.size() % 2 != 0) entries.push_back(0);
+        uint32_t blockSize = static_cast<uint32_t>(8 + entries.size() * 2);
+        size_t base = relocBytes.size();
+        relocBytes.resize(base + blockSize, 0);
+        putU32(relocBytes, base + 0, kv.first);
+        putU32(relocBytes, base + 4, blockSize);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            putU16(relocBytes, base + 8 + i * 2, entries[i]);
+        }
+    }
+    return relocBytes;
+}
+
 #pragma pack(push, 1)
 struct PeSectionHeader {
     char name[8];
@@ -303,8 +329,16 @@ bool PeWriter::write(
         }
     }
 
+    bool hasReloc = false;
+    for (const auto& s : secs) {
+        for (const auto& r : s.relocs) {
+            if (r.type == Relocation::Type::Addr64) { hasReloc = true; break; }
+        }
+        if (hasReloc) break;
+    }
+
     const bool hasIdata = !dllImports.empty();
-    const uint32_t numSections = static_cast<uint32_t>(secs.size() + (hasIdata ? 1 : 0));
+    const uint32_t numSections = static_cast<uint32_t>(secs.size() + (hasIdata ? 1 : 0) + (hasReloc ? 1 : 0));
 
     const uint32_t dosHeaderSize = 0x80;
     const uint32_t peSigSize = 4;
@@ -361,7 +395,7 @@ bool PeWriter::write(
         buildIdata(dllImports, idataRva, idataBytes, iatRvaMap, idataDescSize, iatDirOff, iatDirSize);
         uint32_t vsz = static_cast<uint32_t>(idataBytes.size());
         uint32_t rsz = alignUp(vsz, FILE_ALIGN);
-        PeSectionHeader& sh = peSecHeaders.back();
+        PeSectionHeader& sh = peSecHeaders[secs.size()];
         std::memset(&sh, 0, sizeof(sh));
         std::memcpy(sh.name, ".idata", 6);
         sh.virtualSize = vsz;
@@ -373,8 +407,6 @@ bool PeWriter::write(
         curFileOff += rsz;
     }
 
-    const uint32_t sizeOfImage = curRva;
-
     // Patch import thunks
     for (const auto& kv : importThunkTextOffset) {
         uint32_t thunkOff = kv.second;
@@ -384,33 +416,47 @@ bool PeWriter::write(
         putU32(textSec->bytes, thunkOff + 2, static_cast<uint32_t>(disp));
     }
 
-    // Resolve relocations
-    auto resolveSymbolRva = [&](const std::string& name) -> uint32_t {
+    // Resolve relocations (fail cleanly on unresolved symbol)
+    auto resolveSymbolRva = [&](const std::string& name, uint32_t& outRva) -> bool {
         const Symbol* sym = result.findSymbol(name);
         if (sym && (sym->isExtern || !sym->defined)) {
-            return textSec->virtualAddress + importThunkTextOffset[sym->name];
+            auto it = importThunkTextOffset.find(sym->name);
+            if (it == importThunkTextOffset.end()) return false;
+            outRva = textSec->virtualAddress + it->second;
+            return true;
         }
         if (sym && sym->defined && !sym->isExtern && !sym->isAbsolute) {
             auto sit = secRvaMap.find(sym->sectionName);
-            if (sit != secRvaMap.end()) return sit->second + static_cast<uint32_t>(sym->offset);
+            if (sit == secRvaMap.end()) return false;
+            outRva = sit->second + static_cast<uint32_t>(sym->offset);
+            return true;
         }
         auto it = secRvaMap.find(name);
-        if (it != secRvaMap.end()) return it->second;
-        return 0;
+        if (it != secRvaMap.end()) {
+            outRva = it->second;
+            return true;
+        }
+        return false;
     };
 
+    std::vector<uint32_t> dir64RelocRvas;
     for (auto& s : secs) {
         for (const auto& r : s.relocs) {
-            uint32_t symRva = resolveSymbolRva(r.symbolName);
+            uint32_t symRva = 0;
+            if (!resolveSymbolRva(r.symbolName, symRva)) {
+                errorMsg = "Cozumlenemeyen sembol (PE relocation): " + r.symbolName;
+                return false;
+            }
             uint32_t patchRva = s.virtualAddress + r.offset;
             if (r.type == Relocation::Type::Rel32) {
                 if (r.offset + 4 > s.bytes.size()) continue;
-                int32_t disp = static_cast<int32_t>((symRva + r.addend) - (patchRva + 4));
-                putU32(s.bytes, r.offset, static_cast<uint32_t>(disp));
+                int64_t diff = (static_cast<int64_t>(symRva) + r.addend) - static_cast<int64_t>(patchRva + 4);
+                putU32(s.bytes, r.offset, static_cast<uint32_t>(static_cast<int32_t>(diff)));
             } else if (r.type == Relocation::Type::Addr64) {
                 if (r.offset + 8 > s.bytes.size()) continue;
                 uint64_t va = IMAGE_BASE + symRva + r.addend;
                 putU64(s.bytes, r.offset, va);
+                dir64RelocRvas.push_back(patchRva);
             } else if (r.type == Relocation::Type::Addr32NB) {
                 if (r.offset + 4 > s.bytes.size()) continue;
                 uint32_t val = static_cast<uint32_t>(symRva + r.addend);
@@ -418,6 +464,27 @@ bool PeWriter::write(
             }
         }
     }
+
+    std::vector<uint8_t> relocBytes;
+    uint32_t relocRva = 0;
+    if (hasReloc) {
+        relocRva = curRva;
+        relocBytes = buildBaseRelocSection(dir64RelocRvas);
+        uint32_t vsz = static_cast<uint32_t>(relocBytes.size());
+        uint32_t rsz = alignUp(vsz > 0 ? vsz : 1, FILE_ALIGN);
+        PeSectionHeader& sh = peSecHeaders.back();
+        std::memset(&sh, 0, sizeof(sh));
+        std::memcpy(sh.name, ".reloc", 6);
+        sh.virtualSize = vsz;
+        sh.virtualAddress = curRva;
+        sh.sizeOfRawData = rsz;
+        sh.pointerToRawData = curFileOff;
+        sh.characteristics = 0x42000040; // READ | DISCARDABLE | INITIALIZED_DATA
+        curRva += alignUp(vsz > 0 ? vsz : 1, SECTION_ALIGN);
+        curFileOff += rsz;
+    }
+
+    const uint32_t sizeOfImage = curRva;
 
     // Determine entry point RVA
     uint32_t entryRva = textSec->virtualAddress;
@@ -489,6 +556,10 @@ bool PeWriter::write(
         putU32(headers, p + 112 + 12 * 8, idataRva + iatDirOff);
         putU32(headers, p + 112 + 12 * 8 + 4, iatDirSize);
     }
+    if (hasReloc) {
+        putU32(headers, p + 112 + 5 * 8, relocRva);
+        putU32(headers, p + 112 + 5 * 8 + 4, static_cast<uint32_t>(relocBytes.size()));
+    }
     p += optHeaderSize;
 
     std::memcpy(&headers[p], peSecHeaders.data(), peSecHeaders.size() * sizeof(PeSectionHeader));
@@ -509,10 +580,18 @@ bool PeWriter::write(
     }
 
     if (hasIdata) {
-        uint32_t rsz = peSecHeaders.back().sizeOfRawData;
+        uint32_t rsz = peSecHeaders[secs.size()].sizeOfRawData;
         size_t oldSz = image.size();
         image.resize(oldSz + rsz, 0);
         std::memcpy(&image[oldSz], idataBytes.data(), idataBytes.size());
+    }
+    if (hasReloc) {
+        uint32_t rsz = peSecHeaders.back().sizeOfRawData;
+        size_t oldSz = image.size();
+        image.resize(oldSz + rsz, 0);
+        if (!relocBytes.empty()) {
+            std::memcpy(&image[oldSz], relocBytes.data(), relocBytes.size());
+        }
     }
 
     // Standard PE CheckSum calculation (16-bit folded sum + file size)

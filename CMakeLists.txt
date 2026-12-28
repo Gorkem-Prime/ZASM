@@ -12,7 +12,10 @@ set(ZASM_SOURCES
     src/lexer.cpp
     src/parser.cpp
     src/encoder.cpp
+    src/legacy_encoder.cpp
+    src/bin_writer.cpp
     src/coff_writer.cpp
+    src/elf_writer.cpp
     src/pe_writer.cpp
 )
 

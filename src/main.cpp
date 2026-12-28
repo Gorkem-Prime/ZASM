@@ -1,5 +1,7 @@
+#include "bin_writer.h"
 #include "coff_writer.h"
 #include "diagnostics.h"
+#include "elf_writer.h"
 #include "encoder.h"
 #include "lexer.h"
 #include "parser.h"
@@ -211,6 +213,36 @@ static bool linkModules(
     return true;
 }
 
+static void writeListingFile(const std::string& path, const zasm::AssembleResult& result,
+                             const zasm::DiagnosticEngine& diag) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) return;
+    std::unordered_map<std::string, uint64_t> secBase;
+    uint64_t base = 0;
+    for (const auto& s : result.sections) {
+        secBase[s.name] = base;
+        base += s.bytes.size();
+    }
+    for (const auto& e : result.listing) {
+        auto sit = secBase.find(e.section);
+        uint64_t off = e.offset + ((sit != secBase.end()) ? sit->second : 0);
+        std::ostringstream hex;
+        size_t n = std::min<size_t>(e.bytes.size(), 16);
+        for (size_t i = 0; i < n; ++i) {
+            if (i) hex << ' ';
+            hex << std::uppercase << std::hex << std::setw(2) << std::setfill('0')
+                << static_cast<int>(e.bytes[i]);
+        }
+        if (e.bytes.size() > 16) hex << "...";
+        std::string src = diag.getLine(e.file, e.line);
+        while (!src.empty() && (src.front() == ' ' || src.front() == '\t')) src.erase(src.begin());
+        out << std::dec << std::setfill(' ') << std::right << std::setw(5) << e.line << " "
+            << std::uppercase << std::hex << std::setw(8) << std::setfill('0') << off << " "
+            << std::dec << std::setfill(' ') << std::left << std::setw(38) << hex.str()
+            << " " << src << "\n";
+    }
+}
+
 static void writeMapFile(const std::string& path, const zasm::AssembleResult& result) {
     std::ofstream out(path);
     if (!out) return;
@@ -254,10 +286,11 @@ static void printUsage(const char* prog) {
               << "Kullanim:\n"
               << "  " << prog << " <girdi.asm ...> [secenekler]\n\n"
               << "Secenekler:\n"
-              << "  -f <obj|exe>         Cikti formati (varsayilan: uzantidan algilanir veya exe)\n"
+              << "  -f <obj|exe|bin|elf|elf64>  Cikti formati (varsayilan: uzantidan algilanir veya exe)\n"
               << "  -o <dosya>           Cikti dosya yolu\n"
               << "  -e <sembol>          PE giris noktasi (varsayilan: _start, main veya WinMain)\n"
               << "  -s <console|gui>     PE alt sistemi: console (CUI) veya gui (GUI)\n"
+              << "  -l <dosya>           NASM benzeri listing (.lst) dosyasi uret\n"
               << "  --map <dosya>        Sembol ve bolum haritasi (.map) uret\n"
               << "  --error-log <dosya>  Detayli hata/uyari logunu dosyaya kaydet\n"
               << "  --json-errors        Hata/uyari raporunu JSON formatinda yazdir\n"
@@ -270,15 +303,25 @@ static void printUsage(const char* prog) {
               << "  -h, --help           Yardim mesajini goster\n";
 }
 
+static bool isStackPointer(const zasm::RegisterInfo& reg) {
+    return !reg.isHighByte && !reg.isXmm && !reg.isYmm && !reg.isZmm &&
+           (reg.size == zasm::RegSize::Qword || reg.size == zasm::RegSize::Dword || reg.size == zasm::RegSize::Word) &&
+           reg.code == 4;
+}
+
+static bool isPureZeroImmediate(const zasm::Operand& op) {
+    return op.kind == zasm::OperandKind::Immediate && !op.hasExpr && op.imm == 0;
+}
+
 static void optimizeStatements(std::vector<zasm::Statement>& stmts) {
     for (auto it = stmts.begin(); it != stmts.end(); ) {
         if (it->kind == zasm::StatementKind::Instruction) {
             if (it->name == "mov" && it->operands.size() == 2 &&
                 it->operands[0].kind == zasm::OperandKind::Register &&
                 !it->operands[0].reg.isXmm && !it->operands[0].reg.isYmm && !it->operands[0].reg.isZmm &&
+                !it->operands[0].reg.isMask && !it->operands[0].reg.isCr && !it->operands[0].reg.isDr &&
                 (it->operands[0].reg.size == zasm::RegSize::Qword || it->operands[0].reg.size == zasm::RegSize::Dword) &&
-                it->operands[1].kind == zasm::OperandKind::Immediate &&
-                it->operands[1].imm == 0) {
+                isPureZeroImmediate(it->operands[1])) {
                 it->name = "xor";
                 it->operands[0].reg.size = zasm::RegSize::Dword;
                 it->operands[1] = it->operands[0];
@@ -287,8 +330,8 @@ static void optimizeStatements(std::vector<zasm::Statement>& stmts) {
             }
             if ((it->name == "add" || it->name == "sub") && it->operands.size() == 2 &&
                 it->operands[0].kind == zasm::OperandKind::Register &&
-                it->operands[1].kind == zasm::OperandKind::Immediate &&
-                it->operands[1].imm == 0) {
+                !isStackPointer(it->operands[0].reg) &&
+                isPureZeroImmediate(it->operands[1])) {
                 it = stmts.erase(it);
                 continue;
             }
@@ -315,6 +358,8 @@ static void flushDiagnostics(const zasm::DiagnosticEngine& diag,
 static bool assembleSingleFile(
     const std::string& inputPath,
     bool optO1,
+    bool flatBin,
+    const std::string& dumpSourcePath,
     zasm::DiagnosticEngine& diag,
     zasm::AssembleResult& outResult) {
 
@@ -330,6 +375,11 @@ static bool assembleSingleFile(
     // 1. Preprocessor
     zasm::Preprocessor pp;
     std::string source = pp.process(rawSource, inputPath);
+    if (!dumpSourcePath.empty()) writeTextFile(dumpSourcePath, source);
+    for (const auto& inc : pp.includedFiles()) {
+        std::string incSrc;
+        if (readFile(inc, incSrc)) diag.setSource(inc, incSrc);
+    }
     for (const auto& w : pp.warnings()) {
         int ln = 0; std::string msg;
         parseLinePrefix(w, ln, msg);
@@ -365,6 +415,7 @@ static bool assembleSingleFile(
     // 5. Two-pass Encoder
     zasm::Encoder encoder;
     encoder.setFilePath(inputPath);
+    encoder.setFlatBin(flatBin);
     outResult = encoder.assemble(statements);
     for (const auto& d : outResult.diagnostics) diag.report(d);
     return outResult.success;
@@ -381,6 +432,8 @@ int main(int argc, char* argv[]) {
     std::vector<std::string> inputPaths;
     std::string outputPath;
     std::string mapPath;
+    std::string listPath;
+    std::string dumpSourcePath;
     std::string errorLogPath;
     std::string format;
     std::string entryOverride;
@@ -409,10 +462,14 @@ int main(int argc, char* argv[]) {
             verbose = true;
         } else if (arg == "--dump-hex") {
             showHex = true;
+        } else if (arg == "--dump-source" && i + 1 < argc) {
+            dumpSourcePath = argv[++i];
         } else if (arg == "-O1") {
             optO1 = true;
         } else if (arg == "--json-errors") {
             jsonErrors = true;
+        } else if (arg == "-l" && i + 1 < argc) {
+            listPath = argv[++i];
         } else if (arg == "--map" && i + 1 < argc) {
             mapPath = argv[++i];
         } else if (arg == "--error-log" && i + 1 < argc) {
@@ -439,6 +496,7 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
         } else if (arg == "--map" || arg == "--error-log" || arg == "--max-errors" || arg == "--color" ||
+                   arg == "--dump-source" || arg == "-l" ||
                    arg == "-f" || arg == "-o" || arg == "-e" || arg == "-s") {
             std::cerr << "HATA: '" << arg << "' secenegi bir deger bekliyor.\n";
             return 1;
@@ -458,15 +516,21 @@ int main(int argc, char* argv[]) {
     if (format.empty()) {
         if (!outputPath.empty()) {
             std::string lo = toLower(outputPath);
-            format = (lo.size() >= 4 && lo.substr(lo.size() - 4) == ".obj") ? "obj" : "exe";
+            if (lo.size() >= 4 && lo.substr(lo.size() - 4) == ".obj") format = "obj";
+            else if (lo.size() >= 4 && lo.substr(lo.size() - 4) == ".elf") format = "elf64";
+            else if (lo.size() >= 4 && (lo.substr(lo.size() - 4) == ".bin" ||
+                                        lo.substr(lo.size() - 4) == ".sys" ||
+                                        lo.substr(lo.size() - 4) == ".com" ||
+                                        lo.substr(lo.size() - 4) == ".img")) format = "bin";
+            else format = "exe";
         } else format = "exe";
     }
-    if (format != "obj" && format != "exe") {
-        std::cerr << "HATA: Gecersiz format '" << format << "'. 'obj' veya 'exe' kullanin.\n";
+    if (format != "obj" && format != "exe" && format != "bin" && format != "elf" && format != "elf64") {
+        std::cerr << "HATA: Gecersiz format '" << format << "'. 'obj', 'exe', 'bin', 'elf' veya 'elf64' kullanin.\n";
         return 1;
     }
-    if (format == "obj" && inputPaths.size() > 1) {
-        std::cerr << "HATA: COFF .obj ciktisi icin tek girdi dosyasi belirtin.\n";
+    if ((format == "obj" || format == "bin") && inputPaths.size() > 1) {
+        std::cerr << "HATA: " << format << " ciktisi icin tek girdi dosyasi belirtin.\n";
         return 1;
     }
     if (outputPath.empty()) {
@@ -475,8 +539,9 @@ int main(int argc, char* argv[]) {
         size_t slash = first.find_last_of("\\/");
         std::string base = (dot != std::string::npos && (slash == std::string::npos || dot > slash))
                                ? first.substr(0, dot) : first;
-        outputPath = base + (format == "obj" ? ".obj" : ".exe");
+        outputPath = base + (format == "obj" ? ".obj" : (format == "bin" ? ".bin" : ((format == "elf" || format == "elf64") ? ".elf" : ".exe")));
     }
+    bool flatBin = (format == "bin");
 
     zasm::DiagnosticEngine diag;
     diag.setMaxErrors(maxErrors);
@@ -496,14 +561,14 @@ int main(int argc, char* argv[]) {
     zasm::AssembleResult finalResult;
     bool allOk = true;
     if (inputPaths.size() == 1) {
-        allOk = assembleSingleFile(inputPaths[0], optO1, diag, finalResult);
+        allOk = assembleSingleFile(inputPaths[0], optO1, flatBin, dumpSourcePath, diag, finalResult);
     } else {
         std::vector<zasm::AssembleResult> modules;
         modules.reserve(inputPaths.size());
         for (const auto& path : inputPaths) {
             if (verbose) std::cout << "[DERLE] " << path << "\n";
             zasm::AssembleResult mod;
-            if (!assembleSingleFile(path, optO1, diag, mod)) allOk = false;
+            if (!assembleSingleFile(path, optO1, flatBin, dumpSourcePath, diag, mod)) allOk = false;
             else modules.push_back(std::move(mod));
         }
         if (allOk) {
@@ -547,10 +612,18 @@ int main(int argc, char* argv[]) {
         writeMapFile(mapPath, finalResult);
         std::cout << "Harita dosyasi: " << mapPath << "\n";
     }
+    if (!listPath.empty()) {
+        writeListingFile(listPath, finalResult, diag);
+        std::cout << "Listing dosyasi: " << listPath << "\n";
+    }
 
     std::string writeErr;
     bool ok = (format == "obj")
               ? zasm::CoffWriter::write(outputPath, finalResult, writeErr)
+              : (format == "bin")
+              ? zasm::BinWriter::write(outputPath, finalResult, writeErr)
+              : (format == "elf" || format == "elf64")
+              ? zasm::ElfWriter::write(outputPath, finalResult, writeErr, entryOverride)
               : zasm::PeWriter::write(outputPath, finalResult, writeErr, subsystem, entryOverride);
 
     if (!ok) {

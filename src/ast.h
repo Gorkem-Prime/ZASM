@@ -1,6 +1,7 @@
 #pragma once
 
 #include "diagnostics.h"
+#include "token.h"
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -22,7 +23,8 @@ enum class RegSize : uint8_t {
     Cr = 100,
     Dr = 101,
     St = 102,
-    Tmm = 103
+    Tmm = 103,
+    Segment = 104
 };
 
 struct RegisterInfo {
@@ -50,6 +52,19 @@ enum class OperandKind {
     Label
 };
 
+enum class CpuMode : uint8_t {
+    Bits16 = 16,
+    Bits32 = 32,
+    Bits64 = 64
+};
+
+enum class JumpHint : uint8_t {
+    Default,
+    Short,
+    Near,
+    Far
+};
+
 struct MemoryOperand {
     bool hasBase = false;
     RegisterInfo base;
@@ -60,6 +75,8 @@ struct MemoryOperand {
     bool hasLabel = false;
     std::string label;
     std::vector<std::pair<int, std::string>> dispSymbols;
+    std::vector<Token> dispExprTokens;
+    bool hasDispExpr = false;
     bool ripRelative = false;
     uint8_t segPrefix = 0; // 0 = none, 0x64 = fs:, 0x65 = gs:, etc.
 };
@@ -81,6 +98,17 @@ struct Operand {
     bool sae = false;        // {sae}
     bool hasRounding = false;// {rn-sae}, {rd-sae}, {ru-sae}, {rz-sae}
     uint8_t rounding = 0;    // 0=rn, 1=rd, 2=ru, 3=rz
+
+    // Legacy (16/32-bit) jump distance hint and far-pointer support
+    JumpHint jumpHint = JumpHint::Default;
+    bool isFar = false;
+    std::string farSegLabel;
+    int64_t farSegImm = 0;
+    bool farSegIsLabel = false;
+
+    // Raw expression tokens for deferred (symbol-aware) evaluation
+    std::vector<Token> exprTokens;
+    bool hasExpr = false;
 
     // Source location for accurate diagnostics
     int line = 0;
@@ -108,7 +136,10 @@ enum class StatementKind {
     DirectiveData,     // db, dw, dd, dq, dt, do, dy, dz
     DirectiveReserve,  // resb, resw, resd, resq, rest, reso, resy, resz
     DirectiveAlign,
-    DirectiveTimes
+    DirectiveTimes,
+    DirectiveBits,
+    DirectiveOrg,
+    DirectiveAbsolute
 };
 
 struct DataItem {
@@ -119,6 +150,8 @@ struct DataItem {
     double floatValue = 0.0;
     bool isLabel = false;
     std::string label;
+    std::vector<Token> exprTokens;
+    bool hasExpr = false;
 };
 
 struct Statement {
@@ -126,6 +159,7 @@ struct Statement {
     int line = 0;
     int column = 0;
     int length = 1;
+    std::string file;
     std::string sectionName;
     std::string name;
     std::vector<std::string> names;
@@ -135,6 +169,8 @@ struct Statement {
     int64_t value = 0;
     std::vector<ExprTerm> equExpr;
     bool hasEquExpr = false;
+    std::vector<Token> equTokens;
+    bool hasEquTokens = false;
     std::string prefix;
     std::vector<Statement> innerStatements;
 };
@@ -164,6 +200,7 @@ struct SectionData {
     uint32_t bssSize = 0;
     std::vector<Relocation> relocs;
     uint32_t virtualAddress = 0;
+    uint32_t bssTail = 0; // uninitialized bytes that only advance the address in flat binary
 };
 
 struct Symbol {
@@ -177,12 +214,21 @@ struct Symbol {
     bool defined = false;
 };
 
+struct ListingEntry {
+    std::string file;
+    std::string section;
+    int line = 0;
+    uint64_t offset = 0;
+    std::vector<uint8_t> bytes;
+};
+
 struct AssembleResult {
     bool success = false;
     std::vector<std::string> errors;
     std::vector<Diagnostic> diagnostics;
     std::vector<SectionData> sections;
     std::vector<Symbol> symbols;
+    std::vector<ListingEntry> listing;
     std::string entryPoint;
 
     SectionData* findSection(const std::string& n) {

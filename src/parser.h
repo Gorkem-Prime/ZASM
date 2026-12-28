@@ -46,6 +46,7 @@ private:
     bool parseSizeKeyword(const std::string& lower, RegSize& size);
     int64_t parseConstExpr(int line, bool& ok);
     bool parseEquExpr(int line, Statement& eq);
+    void collectExprTokens(std::vector<Token>& out);
 };
 
 } // namespace zasm

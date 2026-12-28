@@ -1,6 +1,8 @@
 #include "encoder.h"
+#include "expr.h"
 #include <algorithm>
 #include <cstring>
+#include <functional>
 #include <set>
 #include <unordered_map>
 
@@ -80,7 +82,7 @@ void Encoder::addError(const std::string& code, int line, int col, int len,
         d.severity = DiagSeverity::Error;
         d.code = code;
         d.phase = "encoder";
-        d.file = filePath_;
+        d.file = currentFile_.empty() ? filePath_ : currentFile_;
         d.line = line;
         d.column = col;
         d.length = len < 1 ? 1 : len;
@@ -99,7 +101,7 @@ void Encoder::addWarning(const std::string& code, int line, int col, int len,
         d.severity = DiagSeverity::Warning;
         d.code = code;
         d.phase = "encoder";
-        d.file = filePath_;
+        d.file = currentFile_.empty() ? filePath_ : currentFile_;
         d.line = line;
         d.column = col;
         d.length = len < 1 ? 1 : len;
@@ -142,8 +144,65 @@ bool Encoder::getSymbolOffset(const std::string& name, const std::string& curSec
     return true;
 }
 
+size_t Encoder::logicalSize(const SectionData& sec) const {
+    if (flatBin_) return sec.bytes.size() + sec.bssTail;
+    return (sec.kind == SectionKind::Bss) ? sec.bssSize : sec.bytes.size();
+}
+
+void Encoder::materialize(SectionData& sec) {
+    if (flatBin_ && sec.bssTail > 0) {
+        sec.bytes.resize(sec.bytes.size() + sec.bssTail, 0);
+        sec.bssTail = 0;
+    }
+}
+
+bool Encoder::evalTokens(const std::vector<Token>& toks, int line, const SectionData& sec,
+                         int64_t& out, bool reportErrors) {
+    auto resolver = [&](const std::string& name, int64_t& val) -> bool {
+        std::string full = resolveLocalLabel(name);
+        const Symbol* sym = result_.findSymbol(full);
+        if (!sym || !sym->defined) return false;
+        val = static_cast<int64_t>(sym->offset);
+        return true;
+    };
+    ExprEvaluator ev(toks, static_cast<int64_t>(logicalSize(sec)), resolver);
+    ExprResult r = ev.evaluate();
+    if (!r.ok) {
+        if (pass_ == 1) {
+            out = 0;
+            return true; // keep pass 1 byte counts identical to pass 2
+        }
+        if (reportErrors) {
+            addError("E4003", line, r.column, r.length, r.error);
+        }
+        return false;
+    }
+    out = r.value;
+    return true;
+}
+
+int64_t Encoder::resolveMemDisp(const Operand& rmOp, int line, const SectionData& sec, bool& ok) {
+    ok = true;
+    int64_t disp = rmOp.mem.disp;
+    for (const auto& ds : rmOp.mem.dispSymbols) {
+        int64_t cval = 0;
+        if (resolveConstant(ds.second, cval)) disp += ds.first * cval;
+        else { ok = false; addError("E4003", line, rmOp.column, rmOp.length,
+                                    "Bellek yerdegistirmesinde tanimsiz sabit: '" + ds.second + "'"); }
+    }
+    if (rmOp.mem.hasDispExpr) {
+        int64_t v = 0;
+        if (evalTokens(rmOp.mem.dispExprTokens, line, sec, v)) disp += v;
+        else ok = false;
+    }
+    return disp;
+}
+
 bool Encoder::evalEquExpr(const Statement& stmt, const SectionData& sec, int64_t& out) {
-    int64_t curOff = static_cast<int64_t>(sec.kind == SectionKind::Bss ? sec.bssSize : sec.bytes.size());
+    if (stmt.hasEquTokens) {
+        return evalTokens(stmt.equTokens, stmt.line, sec, out);
+    }
+    int64_t curOff = static_cast<int64_t>(logicalSize(sec));
     int64_t total = 0;
     for (const auto& t : stmt.equExpr) {
         if (t.isDollar) total += t.sign * curOff;
@@ -166,6 +225,7 @@ bool Encoder::evalEquExpr(const Statement& stmt, const SectionData& sec, int64_t
 }
 
 void Encoder::emitMemTail(SectionData& sec, uint8_t regField, const Operand& rmOp, int line, int trailingImmBytes) {
+    materialize(sec);
     if (rmOp.kind == OperandKind::Register) {
         emitU8(sec.bytes, makeModRM(3, regField & 7, rmOp.reg.code & 7));
         return;
@@ -216,16 +276,9 @@ void Encoder::emitMemTail(SectionData& sec, uint8_t regField, const Operand& rmO
         return;
     }
 
-    int64_t disp = mem.disp;
-    for (const auto& ds : mem.dispSymbols) {
-        int64_t cval = 0;
-        if (resolveConstant(ds.second, cval)) {
-            disp += ds.first * cval;
-        } else {
-            addError("E4003", line, rmOp.column, rmOp.length,
-                     "Bellek yerdegistirmesinde tanimsiz sabit: '" + ds.second + "'");
-        }
-    }
+    bool dispOk = true;
+    int64_t disp = resolveMemDisp(rmOp, line, sec, dispOk);
+    if (!dispOk) disp = 0;
     if (mem.hasIndex && (mem.index.code & 7) == 4 && mem.index.code < 8) {
         addError("E4002", line, rmOp.column, rmOp.length,
                  "x86-64 SIB adreslemesinde 'rsp'/'esp' indeks yazmaci olarak kullanilamaz.");
@@ -261,6 +314,61 @@ void Encoder::emitMemTail(SectionData& sec, uint8_t regField, const Operand& rmO
     else if (mod == 2) emitU32(sec.bytes, static_cast<uint32_t>(disp));
 }
 
+static bool isRexOnlyByteReg(const RegisterInfo& r) {
+    return r.size == RegSize::Byte && !r.isHighByte && r.code >= 4;
+}
+
+static bool operandUsesHighByte(const Operand* op) {
+    return op && op->kind == OperandKind::Register &&
+           op->reg.size == RegSize::Byte && op->reg.isHighByte;
+}
+
+bool Encoder::validateRexAndHighByte(uint8_t rex, bool needByteRex,
+                                     const Operand* opA, const Operand* opB,
+                                     int line) {
+    bool hasHighByte = operandUsesHighByte(opA) || operandUsesHighByte(opB);
+    if (!hasHighByte) return true;
+
+    bool needsRex = (rex != 0x40) || needByteRex;
+    if (opA && opA->kind == OperandKind::Register && isRexOnlyByteReg(opA->reg)) needsRex = true;
+    if (opB && opB->kind == OperandKind::Register && isRexOnlyByteReg(opB->reg)) needsRex = true;
+
+    if (needsRex) {
+        const Operand* bad = operandUsesHighByte(opA) ? opA : opB;
+        addError("E4008", line, bad->column, bad->length,
+                 "REX prefix ile yuksek bayt registerlari (AH/BH/CH/DH) birlikte kullanilamaz.",
+                 "AH/BH/CH/DH yerine AL/BL/CL/DL veya 32/64-bit yazmac kullanin.");
+        return false;
+    }
+    return true;
+}
+
+void Encoder::validateImmFits(int64_t imm, RegSize sz, const Operand& immOp, int line) {
+    bool overflow = false;
+    const char* bits = "";
+    switch (sz) {
+        case RegSize::Byte:
+            overflow = (imm < -128 || imm > 255);
+            bits = "8-bit";
+            break;
+        case RegSize::Word:
+            overflow = (imm < -32768 || imm > 65535);
+            bits = "16-bit";
+            break;
+        case RegSize::Dword:
+            overflow = (imm < -2147483648LL || imm > 4294967295LL);
+            bits = "32-bit";
+            break;
+        default:
+            return;
+    }
+    if (overflow) {
+        addWarning("W4004", line, immOp.column, immOp.length,
+                   std::string(bits) + " islenene sigmayan sabit deger (" +
+                   std::to_string(imm) + "); ust bitler kesilecek.");
+    }
+}
+
 void Encoder::emitModRMAndMem(
     SectionData& sec, uint8_t regField, const Operand& rmOp, int line,
     bool forceW, bool emitOpSize16, uint8_t op1, uint8_t op2, bool hasOp2,
@@ -269,13 +377,15 @@ void Encoder::emitModRMAndMem(
     bool rexR = (regField & 8) != 0;
     bool rexX = false;
     bool rexB = false;
+    materialize(sec);
 
     if (rmOp.kind == OperandKind::Register) {
         rexB = (rmOp.reg.code & 8) != 0;
         bool needByteRex = byteOp && !rmOp.reg.isHighByte &&
                            ((rmOp.reg.code >= 4 && rmOp.reg.code <= 7) || (regField >= 4 && regField <= 7));
-        if (emitOpSize16) emitU8(sec.bytes, 0x66);
         uint8_t rex = makeRex(forceW, rexR, false, rexB);
+        if (!validateRexAndHighByte(rex, needByteRex, &rmOp, nullptr, line)) return;
+        if (emitOpSize16) emitU8(sec.bytes, 0x66);
         if (rex != 0x40 || needByteRex) emitU8(sec.bytes, rex);
         emitU8(sec.bytes, op1);
         if (hasOp2) emitU8(sec.bytes, op2);
@@ -358,6 +468,7 @@ void Encoder::emitEvex(
 }
 
 void Encoder::emitRel32Target(SectionData& sec, const std::string& rawLabel, int64_t addend, int line, int col, int len) {
+    materialize(sec);
     uint32_t patchOff = static_cast<uint32_t>(sec.bytes.size());
     std::string fullName = resolveLocalLabel(rawLabel);
 
@@ -393,6 +504,7 @@ void Encoder::emitRel32Target(SectionData& sec, const std::string& rawLabel, int
 }
 
 void Encoder::emitData(const Statement& stmt, SectionData& sec) {
+    materialize(sec);
     int w = stmt.dataWidth;
     for (const auto& item : stmt.dataItems) {
         if (item.isString) {
@@ -410,10 +522,35 @@ void Encoder::emitData(const Statement& stmt, SectionData& sec) {
                 emitU64(sec.bytes, bits);
                 if (w > 8) sec.bytes.resize(sec.bytes.size() + static_cast<size_t>(w - 8), 0);
             }
+        } else if (item.hasExpr) {
+            int64_t val = 0;
+            if (!evalTokens(item.exprTokens, stmt.line, sec, val)) val = 0;
+            if (w <= 8) emitImm(sec.bytes, val, w);
+            else {
+                emitImm(sec.bytes, val, 8);
+                sec.bytes.resize(sec.bytes.size() + static_cast<size_t>(w - 8), 0);
+            }
         } else if (item.isLabel) {
             int64_t constVal = 0;
-            if (resolveConstant(item.label, constVal)) {
+            bool isConst = resolveConstant(item.label, constVal);
+            int64_t flatAddr = 0;
+            bool flatOk = false;
+            if (!isConst && flatBin_) {
+                std::string full = resolveLocalLabel(item.label);
+                const Symbol* sym = result_.findSymbol(full);
+                if (sym && sym->defined && !sym->isExtern) {
+                    flatAddr = static_cast<int64_t>(sym->offset) + item.value;
+                    flatOk = true;
+                } else {
+                    addError("E4003", stmt.line, stmt.column, stmt.length,
+                             "Tanimsiz veri sembolu: '" + full + "'");
+                }
+            }
+            if (isConst) {
                 emitImm(sec.bytes, constVal + item.value, w <= 8 ? w : 8);
+                if (w > 8) sec.bytes.resize(sec.bytes.size() + static_cast<size_t>(w - 8), 0);
+            } else if (flatOk) {
+                emitImm(sec.bytes, flatAddr, w <= 8 ? w : 8);
                 if (w > 8) sec.bytes.resize(sec.bytes.size() + static_cast<size_t>(w - 8), 0);
             } else {
                 if (w < 4) {
@@ -450,24 +587,36 @@ void Encoder::emitData(const Statement& stmt, SectionData& sec) {
 }
 
 void Encoder::emitReserve(const Statement& stmt, SectionData& sec) {
-    if (stmt.value < 0) {
+    int64_t countVal = stmt.value;
+    if (stmt.hasEquTokens) {
+        if (!evalTokens(stmt.equTokens, stmt.line, sec, countVal)) return;
+    }
+    if (countVal < 0) {
         addError("E4002", stmt.line, stmt.column, stmt.length, "Rezervasyon miktari negatif olamaz.");
         return;
     }
-    uint64_t total = static_cast<uint64_t>(stmt.value) * static_cast<uint64_t>(stmt.dataWidth);
+    uint64_t total = static_cast<uint64_t>(countVal) * static_cast<uint64_t>(stmt.dataWidth);
     if (total > 0x10000000ULL) {
         addError("E4002", stmt.line, stmt.column, stmt.length, "Rezervasyon boyutu cok buyuk (maksimum 256 MB).");
         return;
     }
     uint32_t count = static_cast<uint32_t>(total);
-    if (sec.kind == SectionKind::Bss) sec.bssSize += count;
+    if (flatBin_) sec.bssTail += count;
+    else if (sec.kind == SectionKind::Bss) sec.bssSize += count;
     else sec.bytes.resize(sec.bytes.size() + count, 0);
 }
 
 void Encoder::emitAlign(const Statement& stmt, SectionData& sec) {
-    if (stmt.value <= 1) return;
-    uint64_t a = static_cast<uint64_t>(stmt.value);
-    if (sec.kind == SectionKind::Bss) {
+    int64_t alignVal = stmt.value;
+    if (stmt.hasEquTokens) {
+        if (!evalTokens(stmt.equTokens, stmt.line, sec, alignVal)) return;
+    }
+    if (alignVal <= 1) return;
+    uint64_t a = static_cast<uint64_t>(alignVal);
+    if (flatBin_) {
+        uint64_t rem = logicalSize(sec) % a;
+        if (rem != 0) sec.bssTail += static_cast<uint32_t>(a - rem);
+    } else if (sec.kind == SectionKind::Bss) {
         uint64_t rem = sec.bssSize % a;
         if (rem != 0) sec.bssSize += static_cast<uint32_t>(a - rem);
     } else {
@@ -611,6 +760,11 @@ const std::vector<std::string>& Encoder::supportedMnemonics() {
 }
 
 void Encoder::emitInstruction(const Statement& stmt, SectionData& sec) {
+    if (mode_ != CpuMode::Bits64) {
+        emitInstructionLegacy(stmt, sec);
+        return;
+    }
+    materialize(sec);
     const std::string& m = stmt.name;
     const auto& ops = stmt.operands;
     int line = stmt.line;
@@ -627,9 +781,18 @@ void Encoder::emitInstruction(const Statement& stmt, SectionData& sec) {
         else if (stmt.prefix == "notrack") emitU8(sec.bytes, 0x3E);
     }
 
-    // Resolve `equ` constants if an operand is a Label matching an equ constant
+    // Resolve `equ` constants and deferred expressions
     std::vector<Operand> rops = ops;
     for (auto& op : rops) {
+        if (op.hasExpr) {
+            int64_t v = 0;
+            if (evalTokens(op.exprTokens, line, sec, v)) op.imm = v;
+        }
+        if (op.kind == OperandKind::Memory && op.mem.hasDispExpr) {
+            int64_t v = 0;
+            if (evalTokens(op.mem.dispExprTokens, line, sec, v)) op.mem.disp += v;
+            op.mem.hasDispExpr = false;
+        }
         if (op.kind == OperandKind::Label) {
             int64_t val = 0;
             if (resolveConstant(op.label, val)) {
@@ -921,6 +1084,9 @@ void Encoder::emitInstruction(const Statement& stmt, SectionData& sec) {
         bool isByte = (sz == RegSize::Byte);
 
         if (dst.kind == OperandKind::Register && src.kind == OperandKind::Register) {
+            bool needByteRex = isByte && (isRexOnlyByteReg(dst.reg) || isRexOnlyByteReg(src.reg));
+            uint8_t rex = makeRex(w, (src.reg.code & 8) != 0, false, (dst.reg.code & 8) != 0);
+            if (!validateRexAndHighByte(rex, needByteRex, &dst, &src, line)) return;
             emitModRMAndMem(sec, src.reg.code, dst, line, w, sz16, isByte ? 0x88 : 0x89, 0, false, 0, isByte);
             return;
         }
@@ -933,6 +1099,7 @@ void Encoder::emitInstruction(const Statement& stmt, SectionData& sec) {
             return;
         }
         if (dst.kind == OperandKind::Register && src.kind == OperandKind::Immediate) {
+            validateImmFits(src.imm, sz, src, line);
             if (isByte) {
                 uint8_t rex = makeRex(false, false, false, (dst.reg.code & 8) != 0);
                 if (rex != 0x40 || (!dst.reg.isHighByte && dst.reg.code >= 4)) emitU8(sec.bytes, rex);
@@ -2070,11 +2237,31 @@ void Encoder::emitInstruction(const Statement& stmt, SectionData& sec) {
 }
 
 void Encoder::processStatement(const Statement& stmt) {
+    currentFile_ = stmt.file.empty() ? filePath_ : stmt.file;
     switch (stmt.kind) {
         case StatementKind::DirectiveSection:
             currentSection_ = stmt.sectionName;
             getOrCreateSection(currentSection_);
             break;
+        case StatementKind::DirectiveBits:
+            mode_ = static_cast<CpuMode>(static_cast<int>(stmt.value));
+            break;
+        case StatementKind::DirectiveOrg:
+        case StatementKind::DirectiveAbsolute: {
+            if (flatBin_) {
+                SectionData& sec = getOrCreateSection(currentSection_);
+                int64_t target = stmt.value;
+                if (stmt.hasEquTokens) {
+                    if (!evalTokens(stmt.equTokens, stmt.line, sec, target)) break;
+                }
+                if (target > 0 && target <= 0x10000000) {
+                    if (sec.bytes.size() + sec.bssTail < static_cast<size_t>(target)) {
+                        sec.bssTail = static_cast<uint32_t>(target - sec.bytes.size());
+                    }
+                }
+            }
+            break;
+        }
         case StatementKind::DirectiveGlobal:
             for (const auto& n : stmt.names) {
                 Symbol& sym = getOrCreateSymbol(n);
@@ -2099,7 +2286,7 @@ void Encoder::processStatement(const Statement& stmt) {
             SectionData& sec = getOrCreateSection(currentSection_);
             Symbol& sym = getOrCreateSymbol(stmt.name);
             sym.isAbsolute = true;
-            if (stmt.hasEquExpr) {
+            if (stmt.hasEquTokens || stmt.hasEquExpr) {
                 int64_t val = 0;
                 if (evalEquExpr(stmt, sec, val)) {
                     sym.offset = static_cast<uint64_t>(val);
@@ -2128,7 +2315,7 @@ void Encoder::processStatement(const Statement& stmt) {
             else lastGlobalLabel_ = stmt.name;
             if (pass_ == 1) {
                 Symbol& sym = getOrCreateSymbol(fullName);
-                if (sym.defined && !sym.isExtern) {
+                if (sym.defined && !sym.isExtern && pass_ == 2) {
                     result_.errors.push_back("Satir " + std::to_string(stmt.line) + ": Tekrar tanimlanan etiket: " + fullName);
                     Diagnostic d;
                     d.severity = DiagSeverity::Error;
@@ -2143,7 +2330,7 @@ void Encoder::processStatement(const Statement& stmt) {
                     result_.diagnostics.push_back(std::move(d));
                 }
                 sym.sectionName = currentSection_;
-                sym.offset = (sec.kind == SectionKind::Bss) ? sec.bssSize : sec.bytes.size();
+                sym.offset = logicalSize(sec);
                 sym.defined = true;
             }
             break;
@@ -2167,20 +2354,84 @@ void Encoder::runPass(const std::vector<Statement>& statements, int pass) {
     pass_ = pass;
     currentSection_ = ".text";
     lastGlobalLabel_.clear();
+    mode_ = CpuMode::Bits64;
     getOrCreateSection(".text");
     if (pass == 2) {
         for (auto& s : result_.sections) {
             s.bytes.clear();
             s.bssSize = 0;
+            s.bssTail = 0;
             s.relocs.clear();
         }
+        result_.errors.clear();
+        result_.diagnostics.clear();
+        result_.listing.clear();
     }
-    for (const auto& stmt : statements) processStatement(stmt);
+    for (const auto& stmt : statements) {
+        size_t beforeSize = 0;
+        size_t beforeTail = 0;
+        size_t beforeBss = 0;
+        if (pass == 2) {
+            if (auto* s = result_.findSection(currentSection_)) {
+                beforeSize = s->bytes.size();
+                beforeTail = s->bssTail;
+                beforeBss = s->bssSize;
+            }
+        }
+        processStatement(stmt);
+        if (pass == 2) {
+            if (auto* s = result_.findSection(currentSection_)) {
+                size_t startOff = beforeSize + beforeTail + (flatBin_ ? 0 : beforeBss);
+                size_t endOff = logicalSize(*s);
+                if (endOff > startOff) {
+                    ListingEntry le;
+                    le.file = stmt.file.empty() ? filePath_ : stmt.file;
+                    le.section = currentSection_;
+                    le.line = stmt.line;
+                    le.offset = startOff;
+                    for (size_t k = beforeSize; k < s->bytes.size(); ++k) le.bytes.push_back(s->bytes[k]);
+                    for (size_t k = le.bytes.size(); k < endOff - startOff; ++k) le.bytes.push_back(0);
+                    result_.listing.push_back(std::move(le));
+                }
+            }
+        }
+    }
 }
 
 AssembleResult Encoder::assemble(const std::vector<Statement>& statements) {
     result_ = AssembleResult{};
-    runPass(statements, 1);
+    // Sembol ofsetleri sabitlenene (yakinsayana) kadar Pass 1'i tekrarla
+    constexpr int kMaxRelaxPasses = 16;
+    for (int iter = 0; iter < kMaxRelaxPasses; ++iter) {
+        std::vector<std::pair<std::string, uint64_t>> prevOffsets;
+        prevOffsets.reserve(result_.symbols.size());
+        for (const auto& sym : result_.symbols) {
+            prevOffsets.emplace_back(sym.name, sym.offset);
+        }
+        for (auto& s : result_.sections) {
+            s.bytes.clear();
+            s.bssSize = 0;
+            s.bssTail = 0;
+            s.relocs.clear();
+        }
+        result_.errors.clear();
+        result_.diagnostics.clear();
+        result_.listing.clear();
+
+        runPass(statements, 1);
+
+        if (iter > 0 && prevOffsets.size() == result_.symbols.size()) {
+            bool converged = true;
+            for (size_t i = 0; i < prevOffsets.size(); ++i) {
+                if (prevOffsets[i].first != result_.symbols[i].name ||
+                    prevOffsets[i].second != result_.symbols[i].offset) {
+                    converged = false;
+                    break;
+                }
+            }
+            if (converged) break;
+        }
+    }
     runPass(statements, 2);
     result_.success = result_.errors.empty();
     return result_;

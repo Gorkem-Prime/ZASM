@@ -17,6 +17,7 @@ public:
 private:
     const std::string& src_;
     std::string filePath_;
+    std::string currentFile_;
     size_t pos_ = 0;
     int line_ = 1;
     int col_ = 1;

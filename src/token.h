@@ -46,6 +46,7 @@ struct Token {
     int line = 1;
     int column = 1;
     int length = 1;
+    std::string file;
 };
 
 } // namespace zasm

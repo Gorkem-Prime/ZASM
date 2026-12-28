@@ -25,7 +25,7 @@ bool Parser::isReserveDirective(const std::string& lower) {
 }
 
 const Token& Parser::peek(size_t offset) const {
-    static const Token eofTok{TokenKind::EndOfFile, "", 0, 0.0, false, 0, 0, 1};
+    static const Token eofTok{TokenKind::EndOfFile, "", 0, 0.0, false, 0, 0, 1, ""};
     if (pos_ + offset >= tokens_.size()) return eofTok;
     return tokens_[pos_ + offset];
 }
@@ -63,7 +63,7 @@ void Parser::addError(const std::string& code, int line, int col, int len,
     d.severity = DiagSeverity::Error;
     d.code = code;
     d.phase = "parser";
-    d.file = filePath_;
+    d.file = peek().file.empty() ? filePath_ : peek().file;
     d.line = line;
     d.column = col;
     d.length = len < 1 ? 1 : len;
@@ -148,6 +148,13 @@ bool Parser::lookupRegister(const std::string& name, RegisterInfo& out) {
         {"r13b", {"r13b", 13, RegSize::Byte, false, false}},
         {"r14b", {"r14b", 14, RegSize::Byte, false, false}},
         {"r15b", {"r15b", 15, RegSize::Byte, false, false}},
+        // 16-bit segment registers (legacy mode)
+        {"es",   {"es", 0, RegSize::Segment}},
+        {"cs",   {"cs", 1, RegSize::Segment}},
+        {"ss",   {"ss", 2, RegSize::Segment}},
+        {"ds",   {"ds", 3, RegSize::Segment}},
+        {"fs",   {"fs", 4, RegSize::Segment}},
+        {"gs",   {"gs", 5, RegSize::Segment}},
     };
 
     std::string lo = toLower(name);
@@ -221,6 +228,24 @@ bool Parser::parseSizeKeyword(const std::string& lower, RegSize& size) {
     if (lower == "ymmword" || lower == "qqword") { size = RegSize::Ymm; return true; }
     if (lower == "zmmword") { size = RegSize::Zmm; return true; }
     return false;
+}
+
+void Parser::collectExprTokens(std::vector<Token>& out) {
+    int depth = 0;
+    while (!check(TokenKind::EndOfFile)) {
+        TokenKind k = peek().kind;
+        if (depth == 0 && (k == TokenKind::NewLine || k == TokenKind::Comma ||
+                           k == TokenKind::RBracket || k == TokenKind::Colon ||
+                           k == TokenKind::RBrace)) {
+            break;
+        }
+        if (k == TokenKind::LParen) ++depth;
+        else if (k == TokenKind::RParen) {
+            if (depth == 0) break;
+            --depth;
+        }
+        out.push_back(advance());
+    }
 }
 
 int64_t Parser::parseConstExpr(int line, bool& ok) {
@@ -330,59 +355,19 @@ int64_t Parser::parseConstExpr(int line, bool& ok) {
 
 bool Parser::parseEquExpr(int line, Statement& eq) {
     eq.hasEquExpr = false;
+    eq.hasEquTokens = false;
     eq.equExpr.clear();
+    eq.equTokens.clear();
     eq.value = 0;
 
-    bool first = true;
-    bool hasSymbolic = false;
-    int64_t constAccum = 0;
-
-    while (!check(TokenKind::NewLine) && !check(TokenKind::EndOfFile)) {
-        int sign = 1;
-        if (match(TokenKind::Plus)) sign = 1;
-        else if (match(TokenKind::Minus)) sign = -1;
-        else if (!first) break;
-        first = false;
-
-        ExprTerm term;
-        term.sign = sign;
-
-        if (match(TokenKind::Dollar)) {
-            term.isDollar = true;
-            hasSymbolic = true;
-            eq.equExpr.push_back(term);
-        } else if (match(TokenKind::DoubleDollar)) {
-            term.isDoubleDollar = true;
-            hasSymbolic = true;
-            eq.equExpr.push_back(term);
-        } else if (check(TokenKind::Identifier)) {
-            term.isLabel = true;
-            term.label = advance().text;
-            hasSymbolic = true;
-            eq.equExpr.push_back(term);
-        } else if (check(TokenKind::Number) || check(TokenKind::LParen) || check(TokenKind::Tilde)) {
-            bool ok = false;
-            int64_t v = parseConstExpr(line, ok);
-            if (!ok) return false;
-            term.value = v;
-            constAccum += sign * v;
-            eq.equExpr.push_back(term);
-        } else if (check(TokenKind::String) && peek().text.size() == 1) {
-            int64_t v = static_cast<unsigned char>(advance().text[0]);
-            term.value = v;
-            constAccum += sign * v;
-            eq.equExpr.push_back(term);
-        } else {
-            const Token& tok = peek();
-            addError("E3006", line, tok.column, tok.length,
-                     "EQU ifadesinde gecersiz token: '" + tok.text + "'",
-                     "Ornek: len equ $ - msg  veya  BUF_SIZE equ 1024");
-            return false;
-        }
+    collectExprTokens(eq.equTokens);
+    if (eq.equTokens.empty()) {
+        addError("E3006", line, peek().column, 1,
+                 "EQU ifadesi bos.",
+                 "Ornek: len equ $ - msg  veya  BUF_SIZE equ 1024");
+        return false;
     }
-
-    if (hasSymbolic) eq.hasEquExpr = true;
-    else eq.value = constAccum;
+    eq.hasEquTokens = true;
     return true;
 }
 
@@ -465,12 +450,37 @@ bool Parser::parseDirective(const std::string& name, int line, int col, Statemen
         return true;
     }
 
-    if (lower == "align" || lower == "alignb") {
-        stmt.kind = StatementKind::DirectiveAlign;
+    if (lower == "bits") {
+        stmt.kind = StatementKind::DirectiveBits;
         bool ok = false;
         stmt.value = parseConstExpr(line, ok);
+        if (!ok || (stmt.value != 16 && stmt.value != 32 && stmt.value != 64)) {
+            addError("E3004", line, col, 4, "bits direktifi 16, 32 veya 64 bekliyor.");
+            skipToEndOfLine();
+            return false;
+        }
         skipToEndOfLine();
-        return ok;
+        return true;
+    }
+
+    if (lower == "org" || lower == "absolute") {
+        stmt.kind = (lower == "org") ? StatementKind::DirectiveOrg : StatementKind::DirectiveAbsolute;
+        collectExprTokens(stmt.equTokens);
+        stmt.hasEquTokens = !stmt.equTokens.empty();
+        skipToEndOfLine();
+        return stmt.hasEquTokens;
+    }
+
+    if (lower == "align" || lower == "alignb") {
+        stmt.kind = StatementKind::DirectiveAlign;
+        collectExprTokens(stmt.equTokens);
+        stmt.hasEquTokens = !stmt.equTokens.empty();
+        if (!stmt.hasEquTokens) {
+            addError("E3004", line, col, 5, "align direktifi bir deger bekliyor.");
+            return false;
+        }
+        skipToEndOfLine();
+        return true;
     }
 
     if (isDataDirective(lower)) {
@@ -498,23 +508,10 @@ bool Parser::parseDirective(const std::string& name, int line, int col, Statemen
                 item.isFloat = true;
                 item.floatValue = sign * advance().floatValue;
                 stmt.dataItems.push_back(item);
-            } else if (check(TokenKind::Identifier)) {
-                item.isLabel = true;
-                item.label = advance().text;
-                if (match(TokenKind::Plus)) {
-                    bool ok = false;
-                    item.value = parseConstExpr(line, ok);
-                    if (!ok) { skipToEndOfLine(); return false; }
-                } else if (match(TokenKind::Minus)) {
-                    bool ok = false;
-                    item.value = -parseConstExpr(line, ok);
-                    if (!ok) { skipToEndOfLine(); return false; }
-                }
-                stmt.dataItems.push_back(item);
             } else {
-                bool ok = false;
-                item.value = parseConstExpr(line, ok);
-                if (!ok) { skipToEndOfLine(); return false; }
+                collectExprTokens(item.exprTokens);
+                if (item.exprTokens.empty()) { skipToEndOfLine(); return false; }
+                item.hasExpr = true;
                 stmt.dataItems.push_back(item);
             }
             if (!match(TokenKind::Comma)) break;
@@ -533,10 +530,14 @@ bool Parser::parseDirective(const std::string& name, int line, int col, Statemen
         else if (lower == "reso") stmt.dataWidth = 16;
         else if (lower == "resy") stmt.dataWidth = 32;
         else stmt.dataWidth = 64;
-        bool ok = false;
-        stmt.value = parseConstExpr(line, ok);
+        collectExprTokens(stmt.equTokens);
+        stmt.hasEquTokens = !stmt.equTokens.empty();
+        if (!stmt.hasEquTokens) {
+            addError("E3004", line, col, 4, "reserve direktifi bir sayi bekliyor.");
+            return false;
+        }
         skipToEndOfLine();
-        return ok;
+        return true;
     }
 
     return false;
@@ -606,13 +607,42 @@ bool Parser::parseMemoryOperand(Operand& op, int line) {
     op.kind = OperandKind::Memory;
     advance(); // '['
 
+    auto registerAhead = [&](size_t off) -> bool {
+        size_t k = pos_ + off;
+        if (k < tokens_.size() && (tokens_[k].kind == TokenKind::Plus || tokens_[k].kind == TokenKind::Minus)) ++k;
+        if (k >= tokens_.size()) return false;
+        if (tokens_[k].kind == TokenKind::Identifier) {
+            RegisterInfo r;
+            if (lookupRegister(tokens_[k].text, r) && r.size != RegSize::Segment) return true;
+        }
+        if (tokens_[k].kind == TokenKind::Number && k + 2 < tokens_.size() &&
+            tokens_[k + 1].kind == TokenKind::Star && tokens_[k + 2].kind == TokenKind::Identifier) {
+            RegisterInfo r;
+            if (lookupRegister(tokens_[k + 2].text, r) && r.size != RegSize::Segment) return true;
+        }
+        return false;
+    };
+
     bool first = true;
     while (!check(TokenKind::RBracket) && !check(TokenKind::NewLine) && !check(TokenKind::EndOfFile)) {
         int64_t sign = 1;
-        if (match(TokenKind::Plus)) {
-            sign = 1;
-        } else if (match(TokenKind::Minus)) {
-            sign = -1;
+        if (check(TokenKind::Plus) || check(TokenKind::Minus)) {
+            bool nextIsReg = registerAhead(1);
+            Token signTok = advance();
+            sign = (signTok.kind == TokenKind::Plus) ? 1 : -1;
+            if (nextIsReg) {
+                // sign belongs to a following register term, not to the displacement expression
+            } else if (!op.mem.dispExprTokens.empty()) {
+                TokenKind lastK = op.mem.dispExprTokens.back().kind;
+                bool lastIsOp = (lastK == TokenKind::Plus || lastK == TokenKind::Minus ||
+                                 lastK == TokenKind::Star || lastK == TokenKind::Slash ||
+                                 lastK == TokenKind::LParen || lastK == TokenKind::Shl ||
+                                 lastK == TokenKind::Shr || lastK == TokenKind::Amp ||
+                                 lastK == TokenKind::Pipe || lastK == TokenKind::Caret);
+                if (!lastIsOp) op.mem.dispExprTokens.push_back(signTok);
+            } else if (sign < 0) {
+                op.mem.dispExprTokens.push_back(signTok);
+            }
         } else if (!first) {
             const Token& tok = peek();
             addError("E3003", line, tok.column, tok.length,
@@ -638,18 +668,12 @@ bool Parser::parseMemoryOperand(Operand& op, int line) {
             }
             if (lo == "rel") {
                 op.mem.ripRelative = true;
-                if (check(TokenKind::Identifier)) {
-                    ident = advance().text;
-                } else {
-                    addError("E3003", line, peek().column, 1,
-                             "'rel' anahtar sozcugunden sonra etiket bekleniyordu.",
-                             "Ornek: [rel mesaj]");
-                    return false;
-                }
+                first = true;
+                continue;
             }
 
             RegisterInfo reg;
-            if (lookupRegister(ident, reg)) {
+            if (lookupRegister(ident, reg) && reg.size != RegSize::Segment) {
                 int scale = 1;
                 if (match(TokenKind::Star)) {
                     if (!check(TokenKind::Number)) {
@@ -662,7 +686,7 @@ bool Parser::parseMemoryOperand(Operand& op, int line) {
                     if (scale != 1 && scale != 2 && scale != 4 && scale != 8) {
                         addError("E3003", line, scTok.column, scTok.length,
                                  "Gecersiz SIB olcegi: " + std::to_string(scale),
-                                 "x86-64 SIB adreslemesinde sadece 1, 2, 4 veya 8 kullanilabilir.");
+                                 "Adreslemede sadece 1, 2, 4 veya 8 kullanilabilir.");
                         return false;
                     }
                     op.mem.hasIndex = true;
@@ -685,27 +709,38 @@ bool Parser::parseMemoryOperand(Operand& op, int line) {
                     return false;
                 }
             } else {
-                op.mem.hasLabel = true;
-                op.mem.label = ident;
-                op.mem.dispSymbols.push_back({static_cast<int>(sign), ident});
+                op.mem.dispExprTokens.push_back(idTok);
+                int depth = 0;
+                while (!check(TokenKind::RBracket) && !check(TokenKind::NewLine) && !check(TokenKind::EndOfFile)) {
+                    if (depth == 0 && (check(TokenKind::Plus) || check(TokenKind::Minus))) {
+                        if (registerAhead(1)) break;
+                    }
+                    if (depth == 0 && check(TokenKind::Comma)) break;
+                    TokenKind k = peek().kind;
+                    if (k == TokenKind::LParen) ++depth;
+                    else if (k == TokenKind::RParen) {
+                        if (depth == 0) break;
+                        --depth;
+                    }
+                    op.mem.dispExprTokens.push_back(advance());
+                }
             }
         } else if (check(TokenKind::Number)) {
-            const Token& numTok = peek();
-            int64_t val = advance().numValue;
+            const Token& numTok = advance();
             if (match(TokenKind::Star)) {
-                if (val != 1 && val != 2 && val != 4 && val != 8) {
+                if (numTok.numValue != 1 && numTok.numValue != 2 && numTok.numValue != 4 && numTok.numValue != 8) {
                     addError("E3003", line, numTok.column, numTok.length,
-                             "Gecersiz SIB olcegi: " + std::to_string(val),
-                             "x86-64 SIB adreslemesinde sadece 1, 2, 4 veya 8 kullanilabilir.");
+                             "Gecersiz SIB olcegi: " + std::to_string(numTok.numValue),
+                             "Adreslemede sadece 1, 2, 4 veya 8 kullanilabilir.");
                     return false;
                 }
                 if (check(TokenKind::Identifier)) {
                     std::string ident = advance().text;
                     RegisterInfo reg;
-                    if (lookupRegister(ident, reg)) {
+                    if (lookupRegister(ident, reg) && reg.size != RegSize::Segment) {
                         op.mem.hasIndex = true;
                         op.mem.index = reg;
-                        op.mem.scale = static_cast<int>(val);
+                        op.mem.scale = static_cast<int>(numTok.numValue);
                         continue;
                     }
                 }
@@ -713,7 +748,20 @@ bool Parser::parseMemoryOperand(Operand& op, int line) {
                          "Olcek carpanindan sonra yazmac bekleniyordu.");
                 return false;
             }
-            op.mem.disp += sign * val;
+            op.mem.dispExprTokens.push_back(numTok);
+        } else if (check(TokenKind::LParen) || check(TokenKind::Dollar) || check(TokenKind::DoubleDollar)) {
+            op.mem.dispExprTokens.push_back(advance());
+            int depth = (tokens_[pos_ - 1].kind == TokenKind::LParen) ? 1 : 0;
+            while (!check(TokenKind::RBracket) && !check(TokenKind::NewLine) && !check(TokenKind::EndOfFile)) {
+                if (depth == 0 && (check(TokenKind::Plus) || check(TokenKind::Minus)) && registerAhead(1)) break;
+                TokenKind k = peek().kind;
+                if (k == TokenKind::LParen) ++depth;
+                else if (k == TokenKind::RParen) {
+                    if (depth == 0) break;
+                    --depth;
+                }
+                op.mem.dispExprTokens.push_back(advance());
+            }
         } else {
             const Token& tok = peek();
             addError("E3003", line, tok.column, tok.length,
@@ -727,6 +775,7 @@ bool Parser::parseMemoryOperand(Operand& op, int line) {
                  "Bellek isleneninde kapatma parantezi ']' eksik.");
         return false;
     }
+    if (!op.mem.dispExprTokens.empty()) op.mem.hasDispExpr = true;
     return parseDecorators(op, line);
 }
 
@@ -777,39 +826,77 @@ bool Parser::parseOperand(Operand& op, int line) {
         const Token& idTok = advance();
         std::string ident = idTok.text;
         std::string lo = toLower(ident);
-        if (lo == "short" || lo == "near" || lo == "rel") {
-            if (check(TokenKind::Identifier)) {
-                ident = advance().text;
-            }
+        if (lo == "short" || lo == "near" || lo == "far" || lo == "rel") {
+            JumpHint hint = (lo == "short") ? JumpHint::Short :
+                            (lo == "far") ? JumpHint::Far : JumpHint::Near;
+            if (!parseOperand(op, line)) return false;
+            if (op.jumpHint == JumpHint::Default && !op.isFar) op.jumpHint = hint;
+            if (hint == JumpHint::Far) op.jumpHint = JumpHint::Far;
+            return true;
         }
         RegisterInfo reg;
-        if (lookupRegister(ident, reg)) {
+        if (lookupRegister(ident, reg) && reg.size != RegSize::Segment) {
             op.kind = OperandKind::Register;
             op.reg = reg;
             op.length = idTok.length;
             return parseDecorators(op, line);
         }
+        // Far pointer: KCODE:label
+        if (check(TokenKind::Colon)) {
+            advance();
+            op.isFar = true;
+            op.jumpHint = JumpHint::Far;
+            op.farSegIsLabel = true;
+            op.farSegLabel = ident;
+            if (check(TokenKind::Identifier)) {
+                op.kind = OperandKind::Label;
+                op.label = advance().text;
+            } else if (check(TokenKind::Number)) {
+                op.kind = OperandKind::Immediate;
+                op.imm = advance().numValue;
+            }
+            return true;
+        }
+        if (lookupRegister(ident, reg) && reg.size == RegSize::Segment) {
+            op.kind = OperandKind::Register;
+            op.reg = reg;
+            op.length = idTok.length;
+            return true;
+        }
+        // Symbol expression with bitwise/multiplicative operators: e.g. VBE3BIOSDATABLOCK>>4
+        if (check(TokenKind::Shl) || check(TokenKind::Shr) || check(TokenKind::Amp) ||
+            check(TokenKind::Pipe) || check(TokenKind::Caret) || check(TokenKind::Star) ||
+            check(TokenKind::Slash) || check(TokenKind::Percent)) {
+            op.kind = OperandKind::Immediate;
+            op.length = idTok.length;
+            op.exprTokens.push_back(idTok);
+            collectExprTokens(op.exprTokens);
+            op.hasExpr = true;
+            return true;
+        }
         op.kind = OperandKind::Label;
         op.label = ident;
         op.length = idTok.length;
-        if (match(TokenKind::Plus)) {
-            bool ok = false;
-            op.labelOffset = parseConstExpr(line, ok);
-            if (!ok) return false;
-        } else if (match(TokenKind::Minus)) {
-            bool ok = false;
-            op.labelOffset = -parseConstExpr(line, ok);
-            if (!ok) return false;
+        if (check(TokenKind::Plus) || check(TokenKind::Minus)) {
+            Token signTok = advance();
+            if (signTok.kind == TokenKind::Minus) {
+                Token minus{TokenKind::Minus, "-", 0, 0.0, false, signTok.line, signTok.column, 1};
+                op.exprTokens.push_back(minus);
+            }
+            collectExprTokens(op.exprTokens);
+            op.hasExpr = true;
         }
         return parseDecorators(op, line);
     }
 
     if (check(TokenKind::Number) || check(TokenKind::Minus) || check(TokenKind::Plus) ||
-        check(TokenKind::LParen) || check(TokenKind::Tilde)) {
+        check(TokenKind::LParen) || check(TokenKind::Tilde) ||
+        check(TokenKind::Dollar) || check(TokenKind::DoubleDollar)) {
         op.kind = OperandKind::Immediate;
-        bool ok = false;
-        op.imm = parseConstExpr(line, ok);
-        return ok;
+        collectExprTokens(op.exprTokens);
+        if (op.exprTokens.empty()) return false;
+        op.hasExpr = true;
+        return true;
     }
 
     if (check(TokenKind::String) && !peek().text.empty() && peek().text.size() <= 8) {
@@ -834,9 +921,23 @@ bool Parser::parseStatement(std::vector<Statement>& out) {
     while (match(TokenKind::NewLine)) {}
     if (check(TokenKind::EndOfFile)) return false;
 
+    // Allow bracketed NASM directives: [BITS 16], [ORG 0]
+    if (check(TokenKind::LBracket) && peek(1).kind == TokenKind::Identifier) {
+        advance();
+    }
+
     const Token& first = peek();
     int line = first.line;
     int col = first.column;
+    std::string file = first.file;
+    struct FileGuard {
+        std::vector<Statement>& v;
+        size_t start;
+        std::string f;
+        ~FileGuard() {
+            for (size_t i = start; i < v.size(); ++i) if (v[i].file.empty()) v[i].file = f;
+        }
+    } fileGuard{out, out.size(), file};
 
     if (first.kind != TokenKind::Identifier) {
         addError("E3001", line, col, first.length,
@@ -847,8 +948,8 @@ bool Parser::parseStatement(std::vector<Statement>& out) {
 
     std::string firstLower = toLower(first.text);
 
-    // Ignore harmless NASM header directives
-    if (firstLower == "bits" || firstLower == "default" || firstLower == "cpu" || firstLower == "use64") {
+    // Ignore harmless NASM header directives (bits/org are handled as real directives)
+    if (firstLower == "default" || firstLower == "cpu" || firstLower == "use64" || firstLower == "use32" || firstLower == "use16") {
         skipToEndOfLine();
         return true;
     }
@@ -862,6 +963,21 @@ bool Parser::parseStatement(std::vector<Statement>& out) {
         lbl.length = first.length;
         lbl.name = advance().text;
         advance(); // ':'
+        // NASM allows "label: equ expression"
+        if ((check(TokenKind::Identifier) && toLower(peek().text) == "equ") || check(TokenKind::Equals)) {
+            advance(); // 'equ' / '='
+            Statement eq;
+            eq.kind = StatementKind::DirectiveEqu;
+            eq.line = line;
+            eq.column = col;
+            eq.length = first.length;
+            eq.file = file;
+            eq.name = lbl.name;
+            bool ok = parseEquExpr(line, eq);
+            skipToEndOfLine();
+            if (ok) out.push_back(eq);
+            return true;
+        }
         out.push_back(lbl);
         if (check(TokenKind::NewLine) || check(TokenKind::EndOfFile)) {
             match(TokenKind::NewLine);
@@ -938,6 +1054,7 @@ bool Parser::parseStatement(std::vector<Statement>& out) {
     // 5) Standalone directives
     if (lower == "section" || lower == "segment" || lower == "global" || lower == "globl" ||
         lower == "export" || lower == "extern" || lower == "extrn" || lower == "import" ||
+        lower == "bits" || lower == "org" || lower == "absolute" ||
         lower == "align" || lower == "alignb" || isDataDirective(lower) || isReserveDirective(lower)) {
         Statement dir;
         if (parseDirective(word, line, wordTok.column, dir)) {
