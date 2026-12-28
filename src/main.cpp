@@ -286,7 +286,8 @@ static void printUsage(const char* prog) {
               << "Kullanim:\n"
               << "  " << prog << " <girdi.asm ...> [secenekler]\n\n"
               << "Secenekler:\n"
-              << "  -f <obj|exe|bin|elf|elf64>  Cikti formati (varsayilan: uzantidan algilanir veya exe)\n"
+              << "  -f <format>          Cikti formati (varsayilan: uzantidan algilanir veya exe)\n"
+              << "                       obj/coff, elf32/elf32-obj, elf64-obj/elfo, elf/elf64, exe, bin\n"
               << "  -o <dosya>           Cikti dosya yolu\n"
               << "  -e <sembol>          PE giris noktasi (varsayilan: _start, main veya WinMain)\n"
               << "  -s <console|gui>     PE alt sistemi: console (CUI) veya gui (GUI)\n"
@@ -517,6 +518,7 @@ int main(int argc, char* argv[]) {
         if (!outputPath.empty()) {
             std::string lo = toLower(outputPath);
             if (lo.size() >= 4 && lo.substr(lo.size() - 4) == ".obj") format = "obj";
+            else if (lo.size() >= 2 && lo.substr(lo.size() - 2) == ".o") format = "elf64-obj";
             else if (lo.size() >= 4 && lo.substr(lo.size() - 4) == ".elf") format = "elf64";
             else if (lo.size() >= 4 && (lo.substr(lo.size() - 4) == ".bin" ||
                                         lo.substr(lo.size() - 4) == ".sys" ||
@@ -525,11 +527,18 @@ int main(int argc, char* argv[]) {
             else format = "exe";
         } else format = "exe";
     }
-    if (format != "obj" && format != "exe" && format != "bin" && format != "elf" && format != "elf64") {
-        std::cerr << "HATA: Gecersiz format '" << format << "'. 'obj', 'exe', 'bin', 'elf' veya 'elf64' kullanin.\n";
+    // Alias normalizasyonu
+    if (format == "coff") format = "obj";
+    else if (format == "elfo" || format == "elf64o" || format == "elf-obj") format = "elf64-obj";
+    else if (format == "elf32" || format == "elf32o") format = "elf32-obj";
+
+    if (format != "obj" && format != "exe" && format != "bin" &&
+        format != "elf" && format != "elf64" &&
+        format != "elf32-obj" && format != "elf64-obj") {
+        std::cerr << "HATA: Gecersiz format '" << format << "'. 'obj', 'coff', 'elf32', 'elf32-obj', 'elf64-obj', 'elfo', 'elf', 'elf64', 'exe' veya 'bin' kullanin.\n";
         return 1;
     }
-    if ((format == "obj" || format == "bin") && inputPaths.size() > 1) {
+    if ((format == "obj" || format == "elf32-obj" || format == "elf64-obj" || format == "bin") && inputPaths.size() > 1) {
         std::cerr << "HATA: " << format << " ciktisi icin tek girdi dosyasi belirtin.\n";
         return 1;
     }
@@ -539,7 +548,12 @@ int main(int argc, char* argv[]) {
         size_t slash = first.find_last_of("\\/");
         std::string base = (dot != std::string::npos && (slash == std::string::npos || dot > slash))
                                ? first.substr(0, dot) : first;
-        outputPath = base + (format == "obj" ? ".obj" : (format == "bin" ? ".bin" : ((format == "elf" || format == "elf64") ? ".elf" : ".exe")));
+        std::string ext = (format == "obj") ? ".obj"
+                        : (format == "elf32-obj" || format == "elf64-obj") ? ".o"
+                        : (format == "bin") ? ".bin"
+                        : (format == "elf" || format == "elf64") ? ".elf"
+                        : ".exe";
+        outputPath = base + ext;
     }
     bool flatBin = (format == "bin");
 
@@ -620,6 +634,10 @@ int main(int argc, char* argv[]) {
     std::string writeErr;
     bool ok = (format == "obj")
               ? zasm::CoffWriter::write(outputPath, finalResult, writeErr)
+              : (format == "elf64-obj")
+              ? zasm::ElfWriter::writeObject64(outputPath, finalResult, writeErr)
+              : (format == "elf32-obj")
+              ? zasm::ElfWriter::writeObject32(outputPath, finalResult, writeErr)
               : (format == "bin")
               ? zasm::BinWriter::write(outputPath, finalResult, writeErr)
               : (format == "elf" || format == "elf64")
